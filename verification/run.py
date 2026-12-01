@@ -830,6 +830,53 @@ def verify_oauth_scopes(args, directory, upstream, envoy, key, valid):
     return cases
 
 
+def verify_jwt_roles(args, directory, upstream, envoy, key, valid):
+    config, _, _ = jwt_gateway_config()
+    log = directory / "roles-envoy.log"
+    role = "orders-reader"
+    reader = {**valid, "roles": [role]}
+    forged = {"roles": role, "x-jwt-roles": '["orders-reader"]', "x-roles": role}
+    cases = []
+    denials = {}
+
+    def check(name, status, claims, *, path=ORDER, user=None, headers=None, corrupt_signature=False):
+        index = len(cases)
+        fields = {"Authorization": "Bearer " + sign_jwt(key, claims, corrupt_signature),
+                  "x-authenticated-user": "forged", "X-Verification-Case": str(index), **(headers or {})}
+        cases.append(verify_request(upstream, name, status, headers=fields, path=path, user=user,
+                                    upstream_authorization=False if status == 200 else None))
+        if status != 200:
+            denials[index] = "jwt_authn_access_denied" if corrupt_signature else "ext_authz_denied"
+
+    with running([str(args.server), "roles"], directory / "roles-authz.log", 19001):
+        with run_jwt_gateway(config, directory, envoy, log):
+            check("signed JWT role grants order access", 200, reader, user="alice")
+            check("second tenant finds exact role after unrelated entries", 200,
+                  {**reader, "sub": "bob", "tenant": "other", "roles": ["viewer", role]},
+                  path="/tenants/other/orders/2", user="bob")
+            check("HTTP role headers cannot supply a missing JWT role", 403, valid, headers=forged)
+            for name, roles in [
+                ("empty role array", []),
+                ("scalar role string", role),
+                ("mixed array with exact role before number", [role, 7]),
+                ("mixed array with exact role after boolean", [False, role]),
+                ("nested role array", [[role]]),
+                ("case-mismatched role", ["Orders-Reader"]),
+                ("role with a longer matching prefix", [role + "-admin"]),
+                ("space-separated roles in one element", ["viewer " + role]),
+            ]:
+                check(name + " is denied", 403, {**valid, "roles": roles})
+            check("nested claim cannot supply a top-level role", 403,
+                  {**valid, "realm_access": {"roles": [role]}})
+            check("signed role cannot cross tenants", 403, reader, path="/tenants/other/orders/2")
+            check("signed role cannot authorize an unknown subject", 403, {**reader, "sub": "unknown"})
+            check("invalid JWT signature cannot grant a role", 401, reader, headers=forged,
+                  corrupt_signature=True)
+            check("role authorizes after rejected requests", 200, reader, user="alice")
+    record_envoy_denials([log], cases, denials)
+    return cases
+
+
 def benchmark(count, workers, expected_identity):
     def batch(size):
         samples = []
@@ -945,6 +992,7 @@ def verify(args, tmp, upstream):
              "sub": "alice", "tenant": "acme"}
     cases.extend(verify_jwt(args, jwt_directory, upstream, envoy, key, valid))
     cases.extend(verify_oauth_scopes(args, jwt_directory, upstream, envoy, key, valid))
+    cases.extend(verify_jwt_roles(args, jwt_directory, upstream, envoy, key, valid))
     if args.samples:
         config = yaml.safe_load(CONFIG.read_text())
         manager = http_manager(config)

@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.10` 源码还支持异步策略、路由权限、就绪探测、Bearer 凭据处理和双向 TLS。策略可以使用客户端证书身份或 Envoy 验签后的 JWT 声明来授权，也可以逐项核对路由要求的 OAuth 权限。使用 rc.10 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.10` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.11` 源码还支持异步策略、路由权限、就绪探测、Bearer 凭据处理和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户和角色，或路由要求的 OAuth 权限来授权。使用 rc.11 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.11` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -88,6 +88,21 @@ fn jwt_order_service(
 3. 运行 `moon run examples/server --target native -- jwt` 启动示例策略。主体为 `alice`、租户为 `acme` 的有效令牌可访问 `GET /tenants/acme/orders/1`。把路径换成其他租户会被拒绝。完整联调命令见「运行订单示例」，脚本会生成临时签名密钥、令牌和 JWKS。[订单策略](examples/server/policy.mbt)
 
 `AsyncService::with_jwt_claims` 提供相同的选择规则。字段名按顶层键精确匹配，选定的空字符串会保留。缺失字段、数字、布尔值、数组及对象不会出现在字符串映射中。没有转发该命名空间或载荷键时，策略收到空映射。若选定路径包含重复字段，或网关为同一 JWT 命名空间发送了不支持的 `typed_filter_metadata`，SDK 在执行策略前返回 `InvalidRequest`。请求头、路由上下文及客户端证书主体仍可通过各自的参数读取。
+
+### 从 JWT 角色数组授权
+
+签发方可以用 `"roles": ["billing-viewer", "orders-reader"]` 表示一个用户拥有多个角色。用 `Service::with_jwt_fields` 或 `AsyncService::with_jwt_fields` 注册策略，将 `sub`、`tenant` 列在 `string_claims`，将 `roles` 列在 `string_list_claims`。策略的第三个参数是 `JwtFields`，可以按名称读取已选字段。两个选择列表合计至少需要一个名称，每个名称只能出现一次。
+
+```moonbit
+fn has_order_reader(fields : @authz.JwtFields) -> Bool {
+  guard fields.string_list("roles") is Some(roles) else { return false }
+  roles.contains("orders-reader")
+}
+```
+
+`string_list` 保留数组顺序和重复项。空数组返回 `Some([])`。字段缺失、值为单个字符串或数组中含有任何非字符串成员时，返回 `None`。策略可以精确匹配某一项。上例会拒绝 `"orders-reader"`、`["Orders-Reader"]` 和 `["orders-reader", 7]`。
+
+沿用前面的 JWT 网关配置，运行 `moon run examples/server --target native -- roles`。读取 `GET /tenants/acme/orders/1` 需要已识别的主体、`tenant=acme` 和 `orders-reader` 角色。示例从验签后的载荷取这三个值，放行时给上游写入确认的用户身份并移除原始凭据。[启动配置](examples/server/main.mbt) · [订单策略](examples/server/policy.mbt)
 
 ### 检查路由要求的 OAuth 权限
 
@@ -265,7 +280,7 @@ moon build --target native --release examples/server
 python3 verification/run.py
 ```
 
-最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`tenant`、`async`、`route`、`readiness`、`bearer`、`mtls`、`principal`、`jwt`、`scopes` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19005，以及一个随机分配的回环管理端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
+最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`tenant`、`async`、`route`、`readiness`、`bearer`、`mtls`、`principal`、`jwt`、`scopes`、`roles` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19005，以及一个随机分配的回环管理端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
 
 `route` 验收使用 `Host: orders.example.test`，会在调整网关配置后重复发送同一请求。`readiness` 验收则启动两个鉴权实例，检查网关识别的健康实例数，以及第一个实例停止接流、退出后订单请求能否到达上游。单独运行 `moon run examples/server --target native -- readiness` 后，在标准输入逐行输入 `ready`、`drain`、`ready` 即可切换状态，关闭输入后进程退出。可在 `readiness` 后传入第二个实例的端口。[就绪控制示例](examples/server/readiness.mbt) · [就绪探测验收结果](verification/readiness-results.json)
 
@@ -280,7 +295,7 @@ python3 verification/run.py
 ## 部署与兼容性
 
 - 已验证的组合为 MoonBit `1.0.0-rc1+3c0520448`、moonrpc `0.22.3`、MoonPolicyKit `0.2.0` 和 Envoy `1.40.2` 的 HTTP ext_authz 过滤器。Native 单元测试覆盖 Windows 和 Linux，网关联调在 Linux 运行。Istio 和 Envoy Gateway 提供同协议接入点，本版本的实测对象是独立 Envoy。[Istio 对接文档](https://istio.io/latest/docs/tasks/security/authorization/authz-custom/) · [Envoy Gateway 对接文档](https://gateway.envoyproxy.io/docs/tasks/security/ext-auth/)
-- 策略读取 HTTP 方法、Envoy 提供的原始请求目标（可能含查询串）和显式选定的小写请求头。`with_context` 可读取指定的路由配置键，`with_attributes` 还读取 `source.principal`。动态元数据支持限于 `with_jwt_claims` 选定的 JWT 字符串字段。请求体、网络层过滤器和路由重写不在本版接口范围内。按 URL 授权时，策略与业务服务应采用一致的路径解释规则。
+- 策略读取 HTTP 方法、Envoy 提供的原始请求目标（可能含查询串）和显式选定的小写请求头。`with_context` 可读取指定的路由配置键，`with_attributes` 还读取 `source.principal`。`with_jwt_claims` 读取选定的 JWT 顶层字符串，`with_jwt_fields` 还可读取顶层字符串数组。请求体、网络层过滤器和路由重写不在本版接口范围内。按 URL 授权时，策略与业务服务应采用一致的路径解释规则。
 - 使用 `encode_raw_headers: true` 保留独立的原始头。重复的策略输入头和重复的鉴权头会被拒绝。旧版字符串映射已合并同名值，SDK 会拒绝含逗号的 Authorization 值；合法 Digest 凭据请使用原始头模式。
 - 身份输出仅接受声明过的 `x-auth-*` 或 `x-authenticated-*` 小写名称。业务上游只信任这些头，并限制直接访问上游的网络路径。随附配置拒绝带下划线的请求头，以适配会对头名作归一化的后端。
 - 默认监听使用本机明文 HTTP/2，适用于可信的本地 Envoy。跨主机时可显式启用 TLS 1.3 和客户端证书验证。64 KiB 限额作用于单条消息和 SDK 解码输入，moonrpc 对压缩输入和多条消息的缓冲不提供整条连接的内存硬上限。
@@ -292,6 +307,8 @@ rc.8 通过了 81 个场景。新增的 11 个客户端身份场景中，获准�
 rc.9 通过了 98 个场景。新增 17 个 JWT 场景中，3 个获准请求把确认的身份送到上游，均未携带原始令牌。Envoy 的 JWT 过滤器拦截 8 个请求，MoonBit 策略另拒绝 6 个请求。报告保留了两种拒绝对应的 Envoy 日志原因。[rc.9 联调结果](verification/jwt-claims-results.json)
 
 rc.10 通过了 117 个场景。新增 19 个 OAuth 权限场景中，5 个请求获准，12 个请求因策略拒绝返回 403，2 个请求因路由权限配置缺失或有误返回 503。收紧同一路由的权限要求后，原先可用的只读令牌也被拒绝。[rc.10 联调结果](verification/oauth-scopes-results.json)
+
+rc.11 通过了 133 个场景。新增 16 个角色授权场景中，3 个获准请求向上游传递了确认的身份，并移除了原始凭据。12 个请求因角色、主体或租户不符合要求返回 403，1 个请求因签名错误返回 401。这 13 个请求均未到达上游。[rc.11 联调结果](verification/jwt-roles-results.json)
 
 ## 性能复现
 

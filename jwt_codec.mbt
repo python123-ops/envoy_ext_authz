@@ -1,4 +1,26 @@
 ///|
+/// Selected top-level claims from the configured Envoy jwt_authn payload.
+pub struct JwtFields {
+  priv strings : Map[String, String]
+  priv lists : Map[String, Array[String]]
+}
+
+///|
+/// Read a selected string claim, preserving an empty string.
+pub fn JwtFields::string(self : JwtFields, name : String) -> String? {
+  self.strings.get(name)
+}
+
+///|
+/// Read a selected list of strings in claim order. Each call returns a copy.
+pub fn JwtFields::string_list(
+  self : JwtFields,
+  name : String,
+) -> Array[String]? {
+  self.lists.get(name).map(items => items.copy())
+}
+
+///|
 // map<string, message> appears in both Metadata and google.protobuf.Struct.
 // Inspect keys first: map entry fields may be in either order, and values
 // outside the selection can contain arbitrary nested protobuf messages.
@@ -29,12 +51,13 @@ fn jwt_selected_entries(
 priv enum JwtMetadataValue {
   Text(String)
   Object(BytesView)
+  List(BytesView)
   Other
 }
 
 ///|
 // A selected google.protobuf.Value must have exactly one recognized kind.
-// Only the payload object is traversed; claim objects and lists stay opaque.
+// The caller decides whether to traverse a selected object or list.
 fn jwt_metadata_value(data : BytesView) -> JwtMetadataValue raise {
   let reader : WireCursor = { data, pos: 0, }
   let mut value : JwtMetadataValue? = None
@@ -66,10 +89,7 @@ fn jwt_metadata_value(data : BytesView) -> JwtMetadataValue raise {
           Other
         }
         (5, 2) => Object(required_payload(reader.payload(wire)))
-        (6, 2) => {
-          ignore(reader.payload(wire))
-          Other
-        }
+        (6, 2) => List(required_payload(reader.payload(wire)))
         _ => raise CodecError("wrong metadata Value wire type")
       },
     )
@@ -81,12 +101,31 @@ fn jwt_metadata_value(data : BytesView) -> JwtMetadataValue raise {
 }
 
 ///|
-fn decode_jwt_claims(
+fn jwt_string_list(data : BytesView) -> Array[String]? raise {
+  let reader : WireCursor = { data, pos: 0, }
+  let mut result : Array[String]? = Some([])
+  while reader.pos < data.length() {
+    let (field, payload) = reader.field()
+    if field == 1 {
+      // A type mismatch drops the entire claim. Validate subsequent Value
+      // messages as well, so the outcome of malformed data is order-independent.
+      match jwt_metadata_value(required_payload(payload)) {
+        Text(text) => if result is Some(items) { items.push(text) }
+        _ => result = None
+      }
+    }
+  }
+  result
+}
+
+///|
+fn decode_jwt_fields(
   data : Bytes,
   payload_key : String,
-  allowed_claims : Map[String, Bool],
-) -> Map[String, String] raise {
-  let claims : Map[String, String] = Map([])
+  string_claims : Map[String, Bool],
+  string_list_claims : Map[String, Bool],
+) -> JwtFields raise {
+  let claims : JwtFields = { strings: Map([]), lists: Map([]), }
   let attributes = nested_message(data[:], 1)
   guard optional_field(attributes, 11) is Some(metadata) else { return claims }
   let jwt_filter = "envoy.filters.http.jwt_authn"
@@ -107,11 +146,16 @@ fn decode_jwt_claims(
   }
   guard jwt_metadata_value(payload) is Object(object) else { return claims }
   let fields = jwt_selected_entries(object, 1, key => {
-    allowed_claims.contains(key)
+    string_claims.contains(key) || string_list_claims.contains(key)
   })
   for key, data in fields {
-    if jwt_metadata_value(data) is Text(text) {
-      claims[key] = text
+    match jwt_metadata_value(data) {
+      Text(text) if string_claims.contains(key) => claims.strings[key] = text
+      List(data) if string_list_claims.contains(key) =>
+        if jwt_string_list(data) is Some(items) {
+          claims.lists[key] = items
+        }
+      _ => ()
     }
   }
   claims

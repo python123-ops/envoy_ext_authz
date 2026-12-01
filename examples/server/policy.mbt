@@ -74,13 +74,14 @@ fn order_tenant(path : String, allow_audit~ : Bool = false) -> String? {
 ///|
 fn jwt_order_user(
   request : @authz.Request,
-  claims : Map[String, String],
+  subject : String?,
+  token_tenant : String?,
   allow_audit~ : Bool = false,
 ) -> String? {
   guard request.http_method == "GET" &&
     order_tenant(request.path, allow_audit~) is Some(tenant) &&
-    claims.get("tenant") == Some(tenant) &&
-    claims.get("sub") is Some(user) &&
+    token_tenant == Some(tenant) &&
+    subject is Some(user) &&
     (user == "alice" || user == "bob") else {
     return None
   }
@@ -92,7 +93,10 @@ fn jwt_order_policy(
   request : @authz.Request,
   claims : Map[String, String],
 ) -> @authz.Decision {
-  guard jwt_order_user(request, claims) is Some(user) else { return Deny(403) }
+  guard jwt_order_user(request, claims.get("sub"), claims.get("tenant"))
+    is Some(user) else {
+    return Deny(403)
+  }
   Allow([("x-authenticated-user", user)])
 }
 
@@ -102,7 +106,13 @@ fn scoped_order_policy(
   attributes : @authz.PolicyAttributes,
   claims : Map[String, String],
 ) -> @authz.Decision {
-  guard jwt_order_user(request, claims, allow_audit=true) is Some(user) &&
+  guard jwt_order_user(
+      request,
+      claims.get("sub"),
+      claims.get("tenant"),
+      allow_audit=true,
+    )
+    is Some(user) &&
     claims.get("scope") is Some(grant) else {
     return Deny(403)
   }
@@ -114,6 +124,21 @@ fn scoped_order_policy(
     _ => return Unavailable
   }
   guard granted.contains_all(required) else { return Deny(403) }
+  Allow([("x-authenticated-user", user)])
+}
+
+///|
+fn role_order_policy(
+  request : @authz.Request,
+  _attributes : @authz.PolicyAttributes,
+  fields : @authz.JwtFields,
+) -> @authz.Decision {
+  guard jwt_order_user(request, fields.string("sub"), fields.string("tenant"))
+    is Some(user) &&
+    fields.string_list("roles") is Some(roles) &&
+    roles.contains("orders-reader") else {
+    return Deny(403)
+  }
   Allow([("x-authenticated-user", user)])
 }
 

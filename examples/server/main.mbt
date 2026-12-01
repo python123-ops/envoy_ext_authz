@@ -93,9 +93,18 @@ async fn main {
         allowed_headers=[],
         identity_headers~,
       ).without_upstream_authorization()
+    [_, "roles"] =>
+      @authz.Service::with_jwt_fields(
+        role_order_policy,
+        payload_key="orders",
+        string_claims=["sub", "tenant"],
+        string_list_claims=["roles"],
+        allowed_headers=[],
+        identity_headers~,
+      ).without_upstream_authorization()
     _ =>
       fail(
-        "Usage: server simple | bearer | tenant | async | route | principal | jwt | scopes | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
+        "Usage: server simple | bearer | tenant | async | route | principal | jwt | scopes | roles | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
       )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)

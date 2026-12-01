@@ -56,6 +56,7 @@ pub fn AsyncService::with_attributes(async (Request, PolicyAttributes) -> Decisi
 pub fn AsyncService::with_bearer_challenge(Self, String) -> Self raise BearerRealmError
 pub fn AsyncService::with_context(async (Request, Map[String, String]) -> Decision, allowed_context_keys~ : Array[String], allowed_headers~ : Array[String], identity_headers~ : Array[String]) -> Self raise RouteConfigurationError
 pub fn AsyncService::with_jwt_claims(async (Request, PolicyAttributes, Map[String, String]) -> Decision, payload_key~ : String, allowed_claims~ : Array[String], allowed_headers~ : Array[String], identity_headers~ : Array[String], allowed_context_keys? : Array[String]) -> Self raise JwtConfigurationError
+pub fn AsyncService::with_jwt_fields(async (Request, PolicyAttributes, JwtFields) -> Decision, payload_key~ : String, string_claims~ : Array[String], string_list_claims~ : Array[String], allowed_headers~ : Array[String], identity_headers~ : Array[String], allowed_context_keys? : Array[String]) -> Self raise JwtConfigurationError
 pub fn AsyncService::without_upstream_authorization(Self) -> Self
 
 pub(all) enum Decision {
@@ -63,6 +64,12 @@ pub(all) enum Decision {
   Deny(Int32)
   Unavailable
 }
+
+pub struct JwtFields {
+  // private fields
+}
+pub fn JwtFields::string(Self, String) -> String?
+pub fn JwtFields::string_list(Self, String) -> Array[String]?
 
 pub struct OAuthScopes {
   // private fields
@@ -91,6 +98,7 @@ pub fn Service::with_attributes((Request, PolicyAttributes) -> Decision, allowed
 pub fn Service::with_bearer_challenge(Self, String) -> Self raise BearerRealmError
 pub fn Service::with_context((Request, Map[String, String]) -> Decision, allowed_context_keys~ : Array[String], allowed_headers~ : Array[String], identity_headers~ : Array[String]) -> Self raise RouteConfigurationError
 pub fn Service::with_jwt_claims((Request, PolicyAttributes, Map[String, String]) -> Decision, payload_key~ : String, allowed_claims~ : Array[String], allowed_headers~ : Array[String], identity_headers~ : Array[String], allowed_context_keys? : Array[String]) -> Self raise JwtConfigurationError
+pub fn Service::with_jwt_fields((Request, PolicyAttributes, JwtFields) -> Decision, payload_key~ : String, string_claims~ : Array[String], string_list_claims~ : Array[String], allowed_headers~ : Array[String], identity_headers~ : Array[String], allowed_context_keys? : Array[String]) -> Self raise JwtConfigurationError
 pub fn Service::without_upstream_authorization(Self) -> Self
 
 // Type aliases

@@ -67,7 +67,7 @@ pub suberror BearerRealmError {
 pub struct Service {
   priv policy : Policy[
     (Request, PolicyAttributes) -> Decision,
-    (Request, PolicyAttributes, Map[String, String]) -> Decision,
+    (Request, PolicyAttributes, JwtFields) -> Decision,
   ]
   priv config : ServiceConfig
 }
@@ -77,7 +77,7 @@ pub struct Service {
 pub struct AsyncService {
   priv policy : Policy[
     async (Request, PolicyAttributes) -> Decision,
-    async (Request, PolicyAttributes, Map[String, String]) -> Decision,
+    async (Request, PolicyAttributes, JwtFields) -> Decision,
   ]
   priv config : ServiceConfig
 }
@@ -91,7 +91,8 @@ priv enum Policy[Basic, Jwt] {
 ///|
 priv struct JwtSelection {
   payload_key : String
-  allowed_claims : Map[String, Bool]
+  string_claims : Map[String, Bool]
+  string_list_claims : Map[String, Bool]
 }
 
 ///|
@@ -195,19 +196,29 @@ fn ServiceConfig::request(
 ///|
 fn jwt_configuration(
   payload_key : String,
-  allowed_claims : Array[String],
+  string_claims : Array[String],
+  string_list_claims : Array[String],
   allowed_headers : Array[String],
   identity_headers : Array[String],
   allowed_context_keys : Array[String],
 ) -> (ServiceConfig, JwtSelection) raise JwtConfigurationError {
   guard !payload_key.is_empty() else { raise InvalidPayloadKey }
-  guard !allowed_claims.is_empty() else { raise EmptyClaimSelection }
-  let names : Map[String, Bool] = Map([])
-  for name in allowed_claims {
-    guard !name.is_empty() && !names.contains(name) else {
+  guard !string_claims.is_empty() || !string_list_claims.is_empty() else {
+    raise EmptyClaimSelection
+  }
+  let strings : Map[String, Bool] = Map([])
+  for name in string_claims {
+    guard !name.is_empty() && !strings.contains(name) else {
       raise InvalidClaimName(name)
     }
-    names[name] = true
+    strings[name] = true
+  }
+  let lists : Map[String, Bool] = Map([])
+  for name in string_list_claims {
+    guard !name.is_empty() && !lists.contains(name) && !strings.contains(name) else {
+      raise InvalidClaimName(name)
+    }
+    lists[name] = true
   }
   let config = ServiceConfig::with_context(
     allowed_headers,
@@ -217,15 +228,20 @@ fn jwt_configuration(
   ) catch {
     error => raise InvalidRouteConfiguration(error)
   }
-  (config, { payload_key, allowed_claims: names, })
+  (config, { payload_key, string_claims: strings, string_list_claims: lists, })
 }
 
 ///|
 fn JwtSelection::decode(
   self : JwtSelection,
   data : Bytes,
-) -> Map[String, String] raise CheckError {
-  decode_jwt_claims(data, self.payload_key, self.allowed_claims) catch {
+) -> JwtFields raise CheckError {
+  decode_jwt_fields(
+    data,
+    self.payload_key,
+    self.string_claims,
+    self.string_list_claims,
+  ) catch {
     _ => raise InvalidRequest
   }
 }
@@ -333,8 +349,33 @@ pub fn Service::with_jwt_claims(
   identity_headers~ : Array[String],
   allowed_context_keys~ : Array[String] = [],
 ) -> Service raise JwtConfigurationError {
+  Service::with_jwt_fields(
+    (request, attributes, fields) => policy(request, attributes, fields.strings),
+    payload_key~,
+    string_claims=allowed_claims,
+    string_list_claims=[],
+    allowed_headers~,
+    identity_headers~,
+    allowed_context_keys~,
+  )
+}
+
+///|
+/// Pass selected top-level strings and arrays of strings from Envoy's jwt_authn
+/// metadata to the policy. Select each exact claim name once across both lists.
+/// At least one list must contain a name.
+pub fn Service::with_jwt_fields(
+  policy : (Request, PolicyAttributes, JwtFields) -> Decision,
+  payload_key~ : String,
+  string_claims~ : Array[String],
+  string_list_claims~ : Array[String],
+  allowed_headers~ : Array[String],
+  identity_headers~ : Array[String],
+  allowed_context_keys~ : Array[String] = [],
+) -> Service raise JwtConfigurationError {
   let (config, selection) = jwt_configuration(
-    payload_key, allowed_claims, allowed_headers, identity_headers, allowed_context_keys,
+    payload_key, string_claims, string_list_claims, allowed_headers, identity_headers,
+    allowed_context_keys,
   )
   { config, policy: WithJwt(selection, policy), }
 }
@@ -432,8 +473,32 @@ pub fn AsyncService::with_jwt_claims(
   identity_headers~ : Array[String],
   allowed_context_keys~ : Array[String] = [],
 ) -> AsyncService raise JwtConfigurationError {
+  AsyncService::with_jwt_fields(
+    (request, attributes, fields) => policy(request, attributes, fields.strings),
+    payload_key~,
+    string_claims=allowed_claims,
+    string_list_claims=[],
+    allowed_headers~,
+    identity_headers~,
+    allowed_context_keys~,
+  )
+}
+
+///|
+/// Await a policy with selected JWT strings and arrays of strings.
+/// Claim names and configuration follow Service::with_jwt_fields.
+pub fn AsyncService::with_jwt_fields(
+  policy : async (Request, PolicyAttributes, JwtFields) -> Decision,
+  payload_key~ : String,
+  string_claims~ : Array[String],
+  string_list_claims~ : Array[String],
+  allowed_headers~ : Array[String],
+  identity_headers~ : Array[String],
+  allowed_context_keys~ : Array[String] = [],
+) -> AsyncService raise JwtConfigurationError {
   let (config, selection) = jwt_configuration(
-    payload_key, allowed_claims, allowed_headers, identity_headers, allowed_context_keys,
+    payload_key, string_claims, string_list_claims, allowed_headers, identity_headers,
+    allowed_context_keys,
   )
   { config, policy: WithJwt(selection, policy), }
 }
