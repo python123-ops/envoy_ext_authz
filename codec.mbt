@@ -286,9 +286,22 @@ fn decode_request_context(
 }
 
 ///|
+fn overwrite_header(key : String, value : Bytes) -> Bytes {
+  let header = @proto.PbWriter::new()
+  header.string_(1, key)
+  header.bytes_(2, value)
+  let option = @proto.PbWriter::new()
+  option.message_(1, header.to_bytes())
+  option.enum_(3, 2) // HeaderValueOption.OVERWRITE_IF_EXISTS_OR_ADD
+  option.to_bytes()
+}
+
+///|
 fn encode_response(
   decision : Decision,
   identity_headers : Array[String],
+  bearer_challenge? : String,
+  remove_authorization~ : Bool = false,
 ) -> Bytes raise {
   let response = @proto.PbWriter::new()
   match decision {
@@ -315,18 +328,15 @@ fn encode_response(
           raise CodecError("identity header is too long")
         }
         declared[key] = true
-        let header = @proto.PbWriter::new()
-        header.string_(1, key)
-        header.bytes_(2, octets)
-        let option = @proto.PbWriter::new()
-        option.message_(1, header.to_bytes())
-        option.enum_(3, 2) // HeaderValueOption.OVERWRITE_IF_EXISTS_OR_ADD
-        ok.message_(2, option.to_bytes())
+        ok.message_(2, overwrite_header(key, octets))
       }
       for key in identity_headers {
         if declared.get(key) is Some(false) {
           ok.string_(5, key)
         }
+      }
+      if remove_authorization {
+        ok.string_(5, "authorization")
       }
       response.message_(1, b"") // google.rpc.Status.OK
       response.message_(3, ok.to_bytes())
@@ -341,6 +351,12 @@ fn encode_response(
       http_status.enum_(1, code)
       let denied = @proto.PbWriter::new()
       denied.message_(1, http_status.to_bytes())
+      if code == 401 && bearer_challenge is Some(challenge) {
+        denied.message_(
+          2,
+          overwrite_header("www-authenticate", @utf8.encode(challenge)),
+        )
+      }
       response.message_(1, status.to_bytes())
       response.message_(2, denied.to_bytes())
     }

@@ -39,6 +39,13 @@ pub suberror RouteConfigurationError {
 }
 
 ///|
+#derive(Debug)
+pub suberror BearerRealmError {
+  InvalidLength
+  InvalidCharacter
+}
+
+///|
 pub struct Service {
   priv policy : (Request, Map[String, String]) -> Decision
   priv config : ServiceConfig
@@ -56,6 +63,8 @@ priv struct ServiceConfig {
   allowed_headers : Array[String]
   identity_headers : Array[String]
   allowed_context_keys : Array[String]
+  bearer_challenge : String?
+  remove_authorization : Bool
 }
 
 ///|
@@ -99,6 +108,8 @@ fn ServiceConfig::new(
     allowed_headers: allowed_headers.copy(),
     identity_headers: identity_headers.copy(),
     allowed_context_keys: [],
+    bearer_challenge: None,
+    remove_authorization: false,
   }
 }
 
@@ -133,6 +144,25 @@ fn ServiceConfig::request(
 }
 
 ///|
+fn ServiceConfig::with_bearer_challenge(
+  self : ServiceConfig,
+  realm : String,
+) -> ServiceConfig raise BearerRealmError {
+  guard !realm.is_empty() && realm.length() <= 128 else { raise InvalidLength }
+  let value = StringBuilder()
+  value.write_string("Bearer realm=\"")
+  for c in realm {
+    guard c >= ' ' && c <= '~' else { raise InvalidCharacter }
+    if c == '"' || c == '\\' {
+      value.write_char('\\')
+    }
+    value.write_char(c)
+  }
+  value.write_char('"')
+  { ..self, bearer_challenge: Some(value.to_string()), }
+}
+
+///|
 fn ServiceConfig::response(
   self : ServiceConfig,
   decision : Decision,
@@ -140,7 +170,12 @@ fn ServiceConfig::response(
   if decision is Unavailable {
     raise PolicyUnavailable
   }
-  encode_response(decision, self.identity_headers) catch {
+  encode_response(
+    decision,
+    self.identity_headers,
+    bearer_challenge?=self.bearer_challenge,
+    remove_authorization=self.remove_authorization,
+  ) catch {
     _ => raise InvalidDecision
   }
 }
@@ -181,6 +216,24 @@ pub fn Service::with_context(
 pub fn Service::check(self : Service, data : Bytes) -> Bytes raise CheckError {
   let (request, context) = self.config.request(data)
   self.config.response((self.policy)(request, context))
+}
+
+///|
+/// Return a service that adds a Bearer challenge to 401 denials. The realm
+/// accepts 1–128 printable ASCII characters, with quotes and backslashes
+/// escaped for the WWW-Authenticate header. A later call replaces the realm.
+pub fn Service::with_bearer_challenge(
+  self : Service,
+  realm : String,
+) -> Service raise BearerRealmError {
+  { ..self, config: self.config.with_bearer_challenge(realm), }
+}
+
+///|
+/// Return a service that tells Envoy to remove Authorization before forwarding
+/// an allowed request upstream. The policy can still read allowlisted headers.
+pub fn Service::without_upstream_authorization(self : Service) -> Service {
+  { ..self, config: { ..self.config, remove_authorization: true, }, }
 }
 
 ///|
@@ -225,4 +278,23 @@ pub async fn AsyncService::check(
     _ => raise PolicyUnavailable
   }
   self.config.response(decision)
+}
+
+///|
+/// Return an async service with the supplied quoted Bearer realm on 401 denials.
+/// The realm follows the validation and escaping rules of Service::with_bearer_challenge.
+pub fn AsyncService::with_bearer_challenge(
+  self : AsyncService,
+  realm : String,
+) -> AsyncService raise BearerRealmError {
+  { ..self, config: self.config.with_bearer_challenge(realm), }
+}
+
+///|
+/// Return an async service that removes Authorization from allowed upstream
+/// requests after the policy has evaluated the incoming headers.
+pub fn AsyncService::without_upstream_authorization(
+  self : AsyncService,
+) -> AsyncService {
+  { ..self, config: { ..self.config, remove_authorization: true, }, }
 }

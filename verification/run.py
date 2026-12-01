@@ -34,6 +34,7 @@ class Upstream(BaseHTTPRequestHandler):
     def do_GET(self):
         with self.server.lock:
             self.server.requests += 1
+            self.server.requests_with_authorization += int("Authorization" in self.headers)
         identity = self.headers.get_all("x-authenticated-user", [])
         body = json.dumps(identity).encode()
         self.send_response(200)
@@ -120,7 +121,7 @@ def running(command, log, port, *, stdin=None):
 def call(conn, path=ORDER, headers=HEADERS):
     conn.request("GET", path, headers=headers)
     response = conn.getresponse()
-    return response.status, response.read()
+    return response, response.read()
 
 
 def call_gateway(path=ORDER, headers=HEADERS):
@@ -131,15 +132,29 @@ def call_gateway(path=ORDER, headers=HEADERS):
         conn.close()
 
 
-def verify_request(upstream, name, expected, *, path=ORDER, headers=HEADERS, user=None):
+def verify_request(upstream, name, expected, *, path=ORDER, headers=HEADERS, user=None,
+                   challenges=None, upstream_authorization=None):
     before = upstream.requests
-    status, body = call_gateway(path, headers)
+    before_authorization = upstream.requests_with_authorization
+    response, body = call_gateway(path, headers)
+    status = response.status
     arrived = upstream.requests - before
     if status != expected or arrived != int(expected == 200):
         raise AssertionError(f"{name}: got HTTP {status}, upstream delta {arrived}, {body!r}")
     if user is not None and json.loads(body) != [user]:
         raise AssertionError(f"{name}: upstream identity {body!r}")
-    return {"case": name, "http": status, "upstream_requests": arrived}
+    case = {"case": name, "http": status, "upstream_requests": arrived}
+    if challenges is not None:
+        actual = response.headers.get_all("WWW-Authenticate", [])
+        if actual != challenges:
+            raise AssertionError(f"{name}: incorrect WWW-Authenticate field(s)")
+        case["www_authenticate_count"] = len(actual)
+    if upstream_authorization is not None:
+        count = upstream.requests_with_authorization - before_authorization
+        if arrived != 1 or count != int(upstream_authorization):
+            raise AssertionError(f"{name}: unexpected Authorization presence at upstream")
+        case["upstream_authorization_present"] = bool(count)
+    return case
 
 
 def verify_async(upstream):
@@ -170,9 +185,9 @@ def verify_async(upstream):
             try:
                 if not directory.alice_waiting.acquire(timeout=2):
                     raise AssertionError("policy did not reach permission directory")
-                status, body = call_gateway("/tenants/other/orders/1",
-                                           {"Authorization": "Bearer bob-demo"})
-                if status != 200 or json.loads(body) != ["bob"] or pending.done():
+                response, body = call_gateway("/tenants/other/orders/1",
+                                             {"Authorization": "Bearer bob-demo"})
+                if response.status != 200 or json.loads(body) != ["bob"] or pending.done():
                     raise AssertionError("independent authorization failed while first lookup waited")
                 second = pool.submit(call_gateway)
                 if not directory.alice_waiting.acquire(timeout=2):
@@ -184,8 +199,8 @@ def verify_async(upstream):
             finally:
                 directory.release_alice.set()
             for future in (pending, second):
-                status, body = future.result(timeout=3)
-                if status != 200 or json.loads(body) != ["alice"]:
+                response, body = future.result(timeout=3)
+                if response.status != 200 or json.loads(body) != ["alice"]:
                     raise AssertionError("suspended authorization failed to resume correctly")
         if upstream.requests != before + 3:
             raise AssertionError("wrong number of concurrent requests reached the upstream")
@@ -255,11 +270,11 @@ def wait_for_health(admin_port, expected_count):
     while time.monotonic() < deadline:
         conn = http.client.HTTPConnection("127.0.0.1", admin_port, timeout=2)
         try:
-            status, body = call(conn, "/stats?format=json&filter=cluster.authz", headers={})
+            response, body = call(conn, "/stats?format=json&filter=cluster.authz", headers={})
         finally:
             conn.close()
-        if status != 200:
-            raise AssertionError(f"admin stats returned {status}")
+        if response.status != 200:
+            raise AssertionError(f"admin stats returned {response.status}")
         stats = {s["name"]: s.get("value") for s in json.loads(body)["stats"] if "name" in s}
         if stats.get(membership) == expected_count and stats.get(counter, 0) > 0:
             return stats[membership]
@@ -339,8 +354,8 @@ def benchmark(count, workers, expected_identity):
             for _ in range(size):
                 start = time.perf_counter_ns()
                 try:
-                    status, body = call(conn)
-                    if status != 200 or json.loads(body) != expected_identity:
+                    response, body = call(conn)
+                    if response.status != 200 or json.loads(body) != expected_identity:
                         errors += 1
                 except (OSError, http.client.HTTPException, ValueError):
                     errors += 1
@@ -374,20 +389,40 @@ def verify(args, tmp, upstream):
     envoy = [args.envoy, "--disable-hot-restart", "--concurrency", "2", "-l", "warn", "-c"]
     cases = []
     measurements = {}
-    for mode in ("simple", "tenant", "async", "route"):
+    for mode in ("simple", "tenant", "async", "route", "bearer"):
         log = tmp / (mode + "-envoy.log")
         with running([str(args.server), mode], tmp / (mode + "-authz.log"), 19001) as authz:
             if mode == "route":
                 cases.extend(verify_route(upstream, envoy, tmp))
                 continue
             with running(envoy + [str(CONFIG)], log, 19000):
+                if mode == "bearer":
+                    challenge = ['Bearer realm="orders"']
+                    cases.extend([
+                        verify_request(upstream, "bearer challenge for missing credential", 401,
+                                       headers={}, challenges=challenge),
+                        verify_request(upstream, "bearer challenge for invalid credential", 401,
+                                       headers={"Authorization": "Bearer invalid-demo"}, challenges=challenge),
+                        verify_request(upstream, "bearer forbidden without challenge", 403,
+                                       headers={"Authorization": "Bearer bob-demo"}, challenges=[]),
+                        verify_request(upstream, "bearer consumes credential and forwards identity", 200,
+                                       headers={**HEADERS, "x-authenticated-user": "other"}, user="alice",
+                                       challenges=[], upstream_authorization=False),
+                    ])
+                    authz.terminate()
+                    authz.wait(4)
+                    cases.append(verify_request(upstream, "bearer service failure without challenge",
+                                                503, challenges=[]))
+                    continue
                 if mode == "async":
                     cases.extend(verify_async(upstream))
                     continue
-                cases.append(verify_request(upstream, mode + " allow", 200, user="alice"))
+                cases.append(verify_request(upstream, mode + " allow", 200, user="alice",
+                                            upstream_authorization=True if mode == "simple" else None))
                 cases.append(verify_request(upstream, mode + " other tenant", 403,
                                             path="/tenants/other/orders/1"))
-                cases.append(verify_request(upstream, mode + " missing credential", 401, headers={}))
+                cases.append(verify_request(upstream, mode + " missing credential", 401, headers={},
+                                            challenges=[] if mode == "simple" else None))
                 cases.append(verify_request(upstream, mode + " authoritative identity", 200,
                                             headers={**HEADERS, "x-authenticated-user": "other"}, user="alice"))
                 if mode == "tenant":
@@ -463,6 +498,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="ext-authz-") as tmp:
         with ThreadingHTTPServer(("127.0.0.1", 19002), Upstream) as upstream:
             upstream.requests = 0
+            upstream.requests_with_authorization = 0
             upstream.lock = threading.Lock()
             thread = threading.Thread(target=upstream.serve_forever, daemon=True)
             thread.start()

@@ -32,6 +32,10 @@ async fn main {
   let service = match args {
     [_, "simple"] =>
       @authz.Service::new(simple_policy, allowed_headers~, identity_headers~)
+    [_, "bearer"] =>
+      @authz.Service::new(simple_policy, allowed_headers~, identity_headers~)
+      .with_bearer_challenge("orders")
+      .without_upstream_authorization()
     [_, "tenant"] =>
       @authz.Service::new(tenant_policy(), allowed_headers~, identity_headers~)
     [_, "route"] =>
@@ -42,7 +46,9 @@ async fn main {
         identity_headers~,
       )
     _ =>
-      fail("Usage: server simple | tenant | async | route | readiness [port]")
+      fail(
+        "Usage: server simple | bearer | tenant | async | route | readiness [port]",
+      )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)
 }

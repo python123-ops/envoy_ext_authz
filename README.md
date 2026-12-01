@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。仓库中的 `0.1.0-rc.4` 还支持异步策略、路由权限配置和就绪探测。使用 rc.4 源码时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.4` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.5` 源码还支持异步策略、路由权限、就绪探测和 Bearer 凭据处理。使用 rc.5 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.5` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -43,6 +43,19 @@ async fn run_gateway_policy(
 ```
 
 `Service` 适合读取本地公钥、内存关系表或定期更新的快照。调用方需要管理监听器和优雅停机时，可通过 `@transport.new_server(service)` 获取已设置单消息上限的 `GrpcServer`。[公共接口](pkg.generated.mbti) · [传输接口](transport/pkg.generated.mbti)
+
+## 向客户端声明 Bearer 认证，向上游传递已验证身份
+
+当订单服务只需要用户身份时，可以让网关在鉴权成功后移除原始 `Authorization` 头。下面的函数接收已经配置好策略的服务，并启用两项独立选项。策略通过 `allowed_headers=["authorization"]` 读取凭据，负责验证令牌并决定访问权限。
+
+```moonbit
+fn protect_orders(service : @authz.Service) -> @authz.Service raise @authz.BearerRealmError {
+  service.with_bearer_challenge("orders").without_upstream_authorization()
+}
+```
+
+- `with_bearer_challenge("orders")` 让 `Deny(401)` 携带一条 `WWW-Authenticate: Bearer realm="orders"`。权限不足的 403 和鉴权服务故障沿用各自的响应。`realm` 接受 1–128 个可打印 ASCII 字符，SDK 会转义双引号和反斜杠。重复设置时以后一个值为准。[RFC 6750 §3](https://datatracker.ietf.org/doc/html/rfc6750#section-3)
+- `without_upstream_authorization()` 让 Envoy 在放行时移除整个 `Authorization` 请求头，适用于上游只消费 `x-authenticated-user` 等已验证身份的部署。仍需原始凭据的上游可以只启用前一项。两个方法均返回新的服务配置，`AsyncService` 提供相同的方法。[Envoy 响应字段](https://www.envoyproxy.io/docs/envoy/latest/api-v3/service/auth/v3/external_auth.proto#envoy-v3-api-field-service-auth-v3-okhttpresponse-headers-to-remove) · [Bearer 验收结果](verification/bearer-results.json)
 
 ## 查询外部权限服务
 
@@ -127,7 +140,7 @@ moon build --target native --release examples/server
 python3 verification/run.py
 ```
 
-最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，依次运行 `simple`、`tenant`、`async`、`route` 和 `readiness` 五种模式。脚本需要 Python 3、PyYAML 和 Envoy 1.40.2，可用 `--envoy` 指定可执行文件。测试占用本机端口 19000–19004，以及一个随机分配的回环管理端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
+最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`tenant`、`async`、`route`、`readiness` 和 `bearer` 六种模式。脚本需要 Python 3、PyYAML 和 Envoy 1.40.2，可用 `--envoy` 指定可执行文件。测试占用本机端口 19000–19004，以及一个随机分配的回环管理端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
 
 `route` 验收使用 `Host: orders.example.test`，会在调整网关配置后重复发送同一请求。`readiness` 验收则启动两个鉴权实例，检查网关识别的健康实例数，以及第一个实例停止接流、退出后订单请求能否到达上游。单独运行 `moon run examples/server --target native -- readiness` 后，在标准输入逐行输入 `ready`、`drain`、`ready` 即可切换状态，关闭输入后进程退出。可在 `readiness` 后传入第二个实例的端口。[就绪控制示例](examples/server/readiness.mbt) · [就绪探测验收结果](verification/readiness-results.json)
 
@@ -147,7 +160,7 @@ python3 verification/run.py
 - 身份输出仅接受声明过的 `x-auth-*` 或 `x-authenticated-*` 小写名称。业务上游只信任这些头，并限制直接访问上游的网络路径。随附配置拒绝带下划线的请求头，以适配会对头名作归一化的后端。
 - 默认监听使用本机明文 HTTP/2，适用于可信的本地 Envoy。跨主机部署需保护该跳的传输与访问权限。64 KiB 限额作用于单条消息和 SDK 解码输入，moonrpc 对压缩输入和多条消息的缓冲不提供整条连接的内存硬上限。
 
-`verification` 下保留了各版本当时的实测结果。rc.1 的 `linux-results.json` 含 11 个场景和延迟基线，rc.2 的 `async-results.json` 含 23 个场景，rc.3 的 `route-results.json` 含 32 个场景，rc.4 的 `readiness-results.json` 含 41 个场景。
+`verification` 下保留了各版本当时的实测结果。rc.1 的 `linux-results.json` 含 11 个场景和延迟基线，rc.2 的 `async-results.json` 含 23 个场景，rc.3 的 `route-results.json` 含 32 个场景，rc.4 的 `readiness-results.json` 含 41 个场景，rc.5 的 `bearer-results.json` 含 46 个场景。
 
 ## 性能复现
 

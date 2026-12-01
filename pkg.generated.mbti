@@ -9,6 +9,12 @@ import {
 
 // Errors
 #derive(@debug.Debug)
+pub suberror BearerRealmError {
+  InvalidLength
+  InvalidCharacter
+}
+
+#derive(@debug.Debug)
 pub(all) suberror CheckError {
   InvalidRequest
   InvalidDecision
@@ -33,7 +39,9 @@ pub struct AsyncService {
 }
 pub async fn AsyncService::check(Self, Bytes) -> Bytes raise CheckError
 pub fn AsyncService::new(async (Request) -> Decision, allowed_headers~ : Array[String], identity_headers~ : Array[String]) -> Self raise ConfigurationError
+pub fn AsyncService::with_bearer_challenge(Self, String) -> Self raise BearerRealmError
 pub fn AsyncService::with_context(async (Request, Map[String, String]) -> Decision, allowed_context_keys~ : Array[String], allowed_headers~ : Array[String], identity_headers~ : Array[String]) -> Self raise RouteConfigurationError
+pub fn AsyncService::without_upstream_authorization(Self) -> Self
 
 pub(all) enum Decision {
   Allow(Array[(String, String)])
@@ -52,7 +60,9 @@ pub struct Service {
 }
 pub fn Service::check(Self, Bytes) -> Bytes raise CheckError
 pub fn Service::new((Request) -> Decision, allowed_headers~ : Array[String], identity_headers~ : Array[String]) -> Self raise ConfigurationError
+pub fn Service::with_bearer_challenge(Self, String) -> Self raise BearerRealmError
 pub fn Service::with_context((Request, Map[String, String]) -> Decision, allowed_context_keys~ : Array[String], allowed_headers~ : Array[String], identity_headers~ : Array[String]) -> Self raise RouteConfigurationError
+pub fn Service::without_upstream_authorization(Self) -> Self
 
 // Type aliases
 
