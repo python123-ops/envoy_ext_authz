@@ -1,0 +1,44 @@
+///|
+/// Shared readiness state for servers created through this handle. Health
+/// probes and admission to Authorization.Check read the same status.
+pub struct Readiness {
+  priv health : @health.HealthService
+}
+
+///|
+/// Start with both the overall server and the authorization service NOT_SERVING.
+pub fn Readiness::new() -> Readiness {
+  let state = { health: @health.HealthService::new(), }
+  state.set_ready(false)
+  state
+}
+
+///|
+/// Update both gRPC health names and admission for subsequent checks.
+/// Policy calls already admitted continue to completion or cancellation.
+pub fn Readiness::set_ready(self : Readiness, ready : Bool) -> Unit {
+  let status : @health.ServingStatus = if ready { Serving } else { NotServing }
+  self.health.set_status("", status)
+  self.health.set_status(authorization_service_name, status)
+}
+
+///|
+/// Register Authorization.Check and grpc.health.v1.Health (Check and Watch).
+pub fn Readiness::new_server(
+  self : Readiness,
+  service : @authz.Service,
+) -> @grpc.GrpcServer {
+  make_server(service, Some(self))
+}
+
+///|
+/// Register an async authorization policy and gRPC health on the same server.
+/// Readiness is checked before a policy takes an in-flight slot.
+pub fn Readiness::new_async_server(
+  self : Readiness,
+  service : @authz.AsyncService,
+  policy_timeout_ms~ : Int32 = default_policy_timeout_ms,
+  max_in_flight~ : Int32 = default_max_in_flight,
+) -> @grpc.GrpcServer raise AsyncServerConfigError {
+  make_async_server(service, Some(self), policy_timeout_ms, max_in_flight)
+}

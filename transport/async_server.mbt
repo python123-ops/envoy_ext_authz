@@ -1,0 +1,99 @@
+///|
+#derive(Debug)
+pub(all) suberror AsyncServerConfigError {
+  InvalidPolicyTimeout
+  InvalidMaxInFlight
+}
+
+///|
+let default_policy_timeout_ms : Int32 = 250
+
+///|
+let default_max_in_flight : Int32 = 64
+
+///|
+async fn timed_check(
+  service : @authz.AsyncService,
+  ctx : @stream.RpcContext,
+  request : Bytes,
+  timeout_ms : Int32,
+) -> Bytes? {
+  let started = @bench.monotonic_clock_start()
+  let result : Result[Bytes, @authz.CheckError]? = @async.with_timeout_opt(
+    timeout_ms,
+    () => Ok(service.check(request)) catch { error => Err(error) },
+  )
+  // A synchronous section of an async callback can delay the timer.
+  // Check the service's own budget again before accepting its result.
+  let elapsed_us = @bench.monotonic_clock_end(started)
+  guard result is Some(checked) && elapsed_us < timeout_ms.to_double() * 1000.0 else {
+    ctx.fail(
+      @wire.Status::DeadlineExceeded.code(),
+      "authorization policy timed out",
+    )
+    return None
+  }
+  match checked {
+    Ok(bytes) => Some(bytes)
+    Err(error) => {
+      fail_check(ctx, error)
+      None
+    }
+  }
+}
+
+///|
+/// Register an asynchronous Authorization.Check policy on a native gRPC server.
+/// The policy timeout starts when a decoded gRPC message is admitted. The
+/// transport independently enforces the peer's grpc-timeout and cancels the
+/// handler when the stream closes. The concurrency limit covers the server
+/// instance across connections. Saturation returns RESOURCE_EXHAUSTED.
+/// Moonrpc invokes this asynchronous handler directly, bypassing registered
+/// unary interceptors. Apply authorization checks inside the policy callback.
+pub fn new_async_server(
+  service : @authz.AsyncService,
+  policy_timeout_ms~ : Int32 = default_policy_timeout_ms,
+  max_in_flight~ : Int32 = default_max_in_flight,
+) -> @grpc.GrpcServer raise AsyncServerConfigError {
+  make_async_server(service, None, policy_timeout_ms, max_in_flight)
+}
+
+///|
+fn make_async_server(
+  service : @authz.AsyncService,
+  readiness : Readiness?,
+  policy_timeout_ms : Int32,
+  max_in_flight : Int32,
+) -> @grpc.GrpcServer raise AsyncServerConfigError {
+  guard policy_timeout_ms > 0 else { raise InvalidPolicyTimeout }
+  guard max_in_flight > 0 else { raise InvalidMaxInFlight }
+  let server = configured_server(readiness)
+  let mut in_flight = 0
+  server.register_handler(
+    check_path,
+    Pushed((ctx, requests, out) => {
+      guard admit_check(readiness, ctx, requests.length()) else {
+        return (out.finish)()
+      }
+      guard in_flight < max_in_flight else {
+        ctx.fail(
+          @wire.Status::ResourceExhausted.code(),
+          "authorization policy is busy",
+        )
+        return (out.finish)()
+      }
+      let response = {
+        in_flight += 1
+        defer {
+          in_flight -= 1
+        }
+        timed_check(service, ctx, requests[0], policy_timeout_ms)
+      }
+      if response is Some(bytes) {
+        (out.send)([bytes])
+      }
+      (out.finish)()
+    }),
+  )
+  server
+}

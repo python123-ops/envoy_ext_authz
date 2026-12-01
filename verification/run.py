@@ -1,0 +1,492 @@
+"""Exercise the MoonBit authorization service through a real local Envoy (Linux)."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+import hashlib
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+import signal
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+
+import yaml
+
+
+CONFIG = Path(__file__).with_name("envoy.yaml")
+ORDER = "/tenants/acme/orders/1"
+HEADERS = {"Authorization": "Bearer alice-demo"}
+
+
+class Upstream(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+
+    def do_GET(self):
+        with self.server.lock:
+            self.server.requests += 1
+        identity = self.headers.get_all("x-authenticated-user", [])
+        body = json.dumps(identity).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+class DirectoryHandler(BaseHTTPRequestHandler):
+    """Local permission directory used by the async policy example."""
+
+    def do_GET(self):
+        directory = self.server
+        directory.lookups.append(self.path)
+        if any(name in self.headers for name in (
+            "Authorization", "Proxy-Authorization", "x-authenticated-user"
+        )):
+            directory.received_credentials = True
+        if self.path == "/allow/alice" and not directory.release_alice.is_set():
+            directory.alice_waiting.release()
+            directory.release_alice.wait(3)
+        status, body = directory.entries.get(self.path, (404, b""))
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # A timed-out policy has already closed the client connection.
+
+    def log_message(self, *args):
+        pass
+
+
+@contextmanager
+def permission_directory():
+    with ThreadingHTTPServer(("127.0.0.1", 19003), DirectoryHandler) as directory:
+        directory.entries = {"/allow/alice": (200, b"acme"), "/allow/bob": (200, b"other")}
+        directory.lookups = []
+        directory.received_credentials = False
+        directory.alice_waiting = threading.Semaphore(0)
+        directory.release_alice = threading.Event()
+        directory.release_alice.set()
+        worker = threading.Thread(target=directory.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield directory
+        finally:
+            directory.release_alice.set()
+            directory.shutdown()
+            worker.join()
+
+
+@contextmanager
+def running(command, log, port, *, stdin=None):
+    with log.open("wb") as output, subprocess.Popen(
+        command, stdin=stdin, stdout=output, stderr=subprocess.STDOUT
+    ) as process:
+        try:
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline:
+                if process.poll() is not None:
+                    raise RuntimeError(f"{command[0]} exited: {log.read_text()[-3000:]}")
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                        break
+                except OSError:
+                    time.sleep(0.05)
+            else:
+                raise TimeoutError(f"listener {port} did not start")
+            yield process
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(4)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+
+
+def call(conn, path=ORDER, headers=HEADERS):
+    conn.request("GET", path, headers=headers)
+    response = conn.getresponse()
+    return response.status, response.read()
+
+
+def call_gateway(path=ORDER, headers=HEADERS):
+    conn = http.client.HTTPConnection("127.0.0.1", 19000, timeout=3)
+    try:
+        return call(conn, path, headers)
+    finally:
+        conn.close()
+
+
+def verify_request(upstream, name, expected, *, path=ORDER, headers=HEADERS, user=None):
+    before = upstream.requests
+    status, body = call_gateway(path, headers)
+    arrived = upstream.requests - before
+    if status != expected or arrived != int(expected == 200):
+        raise AssertionError(f"{name}: got HTTP {status}, upstream delta {arrived}, {body!r}")
+    if user is not None and json.loads(body) != [user]:
+        raise AssertionError(f"{name}: upstream identity {body!r}")
+    return {"case": name, "http": status, "upstream_requests": arrived}
+
+
+def verify_async(upstream):
+    cases = []
+    with permission_directory() as directory:
+        cases.append(verify_request(upstream, "unauthenticated request skips directory", 401, headers={}))
+        if directory.lookups:
+            raise AssertionError("anonymous request reached permission directory")
+        cases.append(verify_request(upstream, "directory authorizes owner", 200, user="alice"))
+        cases.append(verify_request(upstream, "directory denies other tenant", 403,
+                                    path="/tenants/other/orders/1"))
+        for reply, expected, name in [
+            ((404, b""), 403, "unknown directory principal"),
+            ((503, b""), 503, "directory service error"),
+            ((200, b"acme\n"), 503, "malformed directory reply"),
+            ((200, b"a" * 4096), 503, "oversize directory reply"),
+        ]:
+            directory.entries["/allow/alice"] = reply
+            cases.append(verify_request(upstream, name, expected))
+        directory.entries["/allow/alice"] = (200, b"acme")
+
+        # Hold one dependency lookup open. Bob must finish before we release
+        # Alice, and Alice must then resume with her own identity.
+        before = upstream.requests
+        directory.release_alice.clear()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending = pool.submit(call_gateway)
+            try:
+                if not directory.alice_waiting.acquire(timeout=2):
+                    raise AssertionError("policy did not reach permission directory")
+                status, body = call_gateway("/tenants/other/orders/1",
+                                           {"Authorization": "Bearer bob-demo"})
+                if status != 200 or json.loads(body) != ["bob"] or pending.done():
+                    raise AssertionError("independent authorization failed while first lookup waited")
+                second = pool.submit(call_gateway)
+                if not directory.alice_waiting.acquire(timeout=2):
+                    raise AssertionError("second policy did not reach permission directory")
+                calls_at_capacity = len(directory.lookups)
+                cases.append(verify_request(upstream, "async policy at capacity", 503))
+                if len(directory.lookups) != calls_at_capacity:
+                    raise AssertionError("overloaded request reached permission directory")
+            finally:
+                directory.release_alice.set()
+            for future in (pending, second):
+                status, body = future.result(timeout=3)
+                if status != 200 or json.loads(body) != ["alice"]:
+                    raise AssertionError("suspended authorization failed to resume correctly")
+        if upstream.requests != before + 3:
+            raise AssertionError("wrong number of concurrent requests reached the upstream")
+        cases.append({"case": "suspended and independent authorizations", "http": 200,
+                      "upstream_requests": 3})
+
+        directory.release_alice.clear()
+        try:
+            cases.append(verify_request(upstream, "permission directory timeout", 503))
+        finally:
+            directory.release_alice.set()
+        cases.append(verify_request(upstream, "authorized after timeout", 200, user="alice"))
+        if directory.received_credentials:
+            raise AssertionError("gateway credentials were forwarded to the directory")
+    cases.append(verify_request(upstream, "permission directory offline", 503))
+    return cases
+
+
+def verify_route(upstream, envoy, tmp):
+    host = {"Host": "orders.example.test"}
+    alice = {**host, **HEADERS}
+    bob = {**host, "Authorization": "Bearer bob-demo"}
+    with running(envoy + [str(CONFIG)], tmp / "routes-envoy.log", 19000):
+        cases = [
+            verify_request(upstream, "virtual host grants read", 200,
+                           path="/orders/view", headers=alice, user="alice"),
+            verify_request(upstream, "route overrides read with manage", 403,
+                           path="/orders/manage", headers=alice),
+            verify_request(upstream, "manager receives inherited resource and route permission", 200,
+                           path="/orders/manage", headers=bob, user="bob"),
+            verify_request(upstream, "client permission header cannot weaken route", 403,
+                           path="/orders/manage", headers={**alice, "permission": "read"}),
+            verify_request(upstream, "route requires a credential", 401,
+                           path="/orders/view", headers=host),
+            verify_request(upstream, "unconfigured host has no permission", 403,
+                           path="/orders/view", headers=HEADERS),
+            verify_request(upstream, "headers cannot supply missing route context", 403,
+                           path="/orders/view", headers={**HEADERS, "resource": "orders", "permission": "read"}),
+        ]
+    # Keep the authorization process running. Change only Envoy's required
+    # permission and repeat the same request, including its original URL.
+    config = yaml.safe_load(CONFIG.read_text())
+    hosts = http_manager(config)["route_config"]["virtual_hosts"]
+    orders_host = next(vhost for vhost in hosts if "orders.example.test" in vhost["domains"])
+    settings = orders_host["typed_per_filter_config"]["envoy.filters.http.ext_authz"]["check_settings"]
+    settings["context_extensions"]["permission"] = "manage"
+    updated = tmp / "updated-routes.yaml"
+    updated.write_text(yaml.safe_dump(config))
+    with running(envoy + [str(updated)], tmp / "updated-routes.log", 19000):
+        cases.append(verify_request(upstream, "same request after tightening route permission", 403,
+                                    path="/orders/view", headers=alice))
+        cases.append(verify_request(upstream, "manager can use reconfigured route", 200,
+                                    path="/orders/view", headers=bob, user="bob"))
+    return cases
+
+
+def http_manager(config):
+    listener = config["static_resources"]["listeners"][0]
+    return listener["filter_chains"][0]["filters"][0]["typed_config"]
+
+
+def wait_for_health(admin_port, expected_count):
+    """Wait for a probe result as well as membership, including the initial failure."""
+    deadline = time.monotonic() + 10
+    counter = "cluster.authz.health_check." + ("success" if expected_count else "failure")
+    membership = "cluster.authz.membership_healthy"
+    while time.monotonic() < deadline:
+        conn = http.client.HTTPConnection("127.0.0.1", admin_port, timeout=2)
+        try:
+            status, body = call(conn, "/stats?format=json&filter=cluster.authz", headers={})
+        finally:
+            conn.close()
+        if status != 200:
+            raise AssertionError(f"admin stats returned {status}")
+        stats = {s["name"]: s.get("value") for s in json.loads(body)["stats"] if "name" in s}
+        if stats.get(membership) == expected_count and stats.get(counter, 0) > 0:
+            return stats[membership]
+        time.sleep(0.05)
+    raise AssertionError(f"Envoy did not report {expected_count} healthy endpoints: "
+                         f"{membership}={stats.get(membership)}, {counter}={stats.get(counter)}")
+
+
+def verify_readiness(args, tmp, upstream, envoy):
+    config = yaml.safe_load(CONFIG.read_text())
+    authz = next(c for c in config["static_resources"]["clusters"] if c["name"] == "authz")
+    replica_port = 19004
+    endpoints = authz["load_assignment"]["endpoints"][0]["lb_endpoints"]
+    endpoints.append({"endpoint": {"address": {
+        "socket_address": {"address": "127.0.0.1", "port_value": replica_port},
+    }}})
+    authz["health_checks"] = [{
+        "timeout": "0.5s", "interval": "0.2s", "no_traffic_interval": "0.2s",
+        "healthy_threshold": 1, "unhealthy_threshold": 1,
+        "grpc_health_check": {"service_name": "envoy.service.auth.v3.Authorization"},
+    }]
+    authz["common_lb_config"] = {"healthy_panic_threshold": {"value": 0}, "update_merge_window": "0s"}
+    config["admin"] = {"address": {"socket_address": {"address": "127.0.0.1", "port_value": 0}}}
+    config_path = tmp / "readiness.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+    address_path = tmp / "admin.addr"
+    command = envoy + [str(config_path), "--admin-address-path", str(address_path)]
+    cases = []
+    instance = [str(args.server), "readiness"]
+    with ExitStack() as processes:
+        service = processes.enter_context(running(instance, tmp / "readiness.log", 19001,
+                                                  stdin=subprocess.PIPE))
+        replica = processes.enter_context(running(instance + [str(replica_port)], tmp / "replica.log",
+                                                  replica_port, stdin=subprocess.PIPE))
+        processes.enter_context(running(command, tmp / "health-envoy.log", 19000))
+        admin_port = int(address_path.read_text().strip().rsplit(":", 1)[1])
+
+        def verify_membership(expected_count, name, requests=1):
+            count = wait_for_health(admin_port, expected_count)
+            status = 200 if count else 503
+            arrived = 0
+            for _ in range(requests):
+                case = verify_request(upstream, name, status, user="alice" if count else None)
+                arrived += case["upstream_requests"]
+            cases.append({"case": name, "http": status, "upstream_requests": arrived,
+                          "requests": requests, "healthy_authz_endpoints": count})
+
+        verify_membership(0, "startup before policy is ready")
+        for target, control, expected_count, name in [
+            (service, b"ready\n", 1, "policy ready"),
+            (service, b"drain\n", 0, "policy draining"),
+            (service, b"ready\n", 1, "policy resumed"),
+            (replica, b"ready\n", 2, "both authorization replicas ready"),
+            (service, b"drain\n", 1, "replica serves during primary drain"),
+        ]:
+            target.stdin.write(control)
+            target.stdin.flush()
+            verify_membership(expected_count, name, requests=8)
+        cases.append(verify_request(upstream, "ready service still enforces credentials", 401, headers={}))
+        for target, expected_count, name in [
+            (service, 1, "replica serves after primary exits"),
+            (replica, 0, "last replica control channel closed"),
+        ]:
+            target.stdin.close()
+            if target.wait(timeout=5) != 0:
+                raise AssertionError("readiness service failed to stop on EOF")
+            verify_membership(expected_count, name, requests=8)
+    return cases
+
+
+def benchmark(count, workers, expected_identity):
+    def batch(size):
+        samples = []
+        errors = 0
+        conn = http.client.HTTPConnection("127.0.0.1", 19000, timeout=5)
+        try:
+            for _ in range(size):
+                start = time.perf_counter_ns()
+                try:
+                    status, body = call(conn)
+                    if status != 200 or json.loads(body) != expected_identity:
+                        errors += 1
+                except (OSError, http.client.HTTPException, ValueError):
+                    errors += 1
+                    conn.close()
+                samples.append((time.perf_counter_ns() - start) // 1000)
+        finally:
+            conn.close()
+        return samples, errors
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        warmup = list(pool.map(batch, [8] * workers))
+        if any(errors for _, errors in warmup):
+            raise AssertionError("benchmark warmup returned errors")
+        start = time.perf_counter()
+        groups = list(pool.map(batch, [count // workers + (i < count % workers)
+                                      for i in range(workers)]))
+        elapsed = time.perf_counter() - start
+    raw = [sample for samples, _ in groups for sample in samples]
+    ordered = sorted(raw)
+    errors = sum(n for _, n in groups)
+    return {
+        "requests": count, "concurrency": workers, "errors": errors,
+        "error_rate": errors / count, "requests_per_second": round(count / elapsed, 2),
+        "p95_ms": ordered[math.ceil(count * 0.95) - 1] / 1000,
+        "p99_ms": ordered[math.ceil(count * 0.99) - 1] / 1000,
+        "latencies_us": raw,
+    }
+
+
+def verify(args, tmp, upstream):
+    envoy = [args.envoy, "--disable-hot-restart", "--concurrency", "2", "-l", "warn", "-c"]
+    cases = []
+    measurements = {}
+    for mode in ("simple", "tenant", "async", "route"):
+        log = tmp / (mode + "-envoy.log")
+        with running([str(args.server), mode], tmp / (mode + "-authz.log"), 19001) as authz:
+            if mode == "route":
+                cases.extend(verify_route(upstream, envoy, tmp))
+                continue
+            with running(envoy + [str(CONFIG)], log, 19000):
+                if mode == "async":
+                    cases.extend(verify_async(upstream))
+                    continue
+                cases.append(verify_request(upstream, mode + " allow", 200, user="alice"))
+                cases.append(verify_request(upstream, mode + " other tenant", 403,
+                                            path="/tenants/other/orders/1"))
+                cases.append(verify_request(upstream, mode + " missing credential", 401, headers={}))
+                cases.append(verify_request(upstream, mode + " authoritative identity", 200,
+                                            headers={**HEADERS, "x-authenticated-user": "other"}, user="alice"))
+                if mode == "tenant":
+                    cases.append(verify_request(upstream, "second tenant owner", 200,
+                                                headers={"Authorization": "Bearer bob-demo"},
+                                                path="/tenants/other/orders/1", user="bob"))
+                    if args.samples:
+                        measurements["enabled"] = benchmark(args.samples, args.concurrency, ["alice"])
+                    authz.send_signal(signal.SIGSTOP)
+                    try:
+                        cases.append(verify_request(upstream, "policy service deadline", 503))
+                    finally:
+                        authz.send_signal(signal.SIGCONT)
+                    authz.terminate()
+                    authz.wait(4)
+                    cases.append(verify_request(upstream, "policy service stopped", 503))
+        if mode == "tenant":
+            details = log.read_text(errors="replace")
+            for marker in ("ext_authz_denied", "ext_authz_error"):
+                if marker not in details:
+                    raise AssertionError(f"missing Envoy log evidence: {marker}")
+    cases.extend(verify_readiness(args, tmp, upstream, envoy))
+    if args.samples:
+        config = yaml.safe_load(CONFIG.read_text())
+        manager = http_manager(config)
+        manager["http_filters"] = [f for f in manager["http_filters"]
+                                   if f["name"] != "envoy.filters.http.ext_authz"]
+        baseline = tmp / "baseline.yaml"
+        baseline.write_text(yaml.safe_dump(config))
+        with running(envoy + [str(baseline)], tmp / "baseline.log", 19000):
+            measurements["disabled"] = benchmark(args.samples, args.concurrency, [])
+    return cases, measurements
+
+
+def build_environment(envoy):
+    version_output = subprocess.check_output([envoy, "--version"], text=True)
+    build = re.search(r"\bversion:\s*(\S+)\s*$", version_output)
+    if build is None:
+        raise ValueError("Envoy did not report a build version")
+    tools = json.loads(subprocess.check_output(
+        ["moon", "version", "--all", "--json", "--no-path"], text=True
+    ))["items"]
+    versions = []
+    for tool in tools:
+        name, version = tool["name"], tool["version"]
+        versions.append(version if version.startswith(name + " ") else f"{name} {version}")
+    release = platform.release()
+    kernel = re.match(r"\d+(?:\.\d+)*", release)
+    system = platform.system() + (" " + kernel.group() if kernel else "")
+    environment = [system, platform.machine()]
+    if "microsoft-standard-wsl2" in release.lower():
+        environment.append("WSL2")
+    libc, version = platform.libc_ver()
+    if libc:
+        environment.append(f"{libc} {version}".strip())
+    return {
+        "envoy": "envoy version: " + build.group(1),
+        "platform": ", ".join(environment), "cpu_count": os.cpu_count(), "moon": "\n".join(versions),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--envoy", default="envoy")
+    parser.add_argument("--server", type=Path, default=Path("_build/native/release/build/examples/server/server.exe"))
+    parser.add_argument("--samples", type=int, default=0)
+    parser.add_argument("--concurrency", type=int, default=8)
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    args.server = args.server.resolve(strict=True)
+    if args.samples < 0 or args.concurrency < 1:
+        parser.error("samples must be nonnegative and concurrency positive")
+    with tempfile.TemporaryDirectory(prefix="ext-authz-") as tmp:
+        with ThreadingHTTPServer(("127.0.0.1", 19002), Upstream) as upstream:
+            upstream.requests = 0
+            upstream.lock = threading.Lock()
+            thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+            thread.start()
+            try:
+                cases, measurements = verify(args, Path(tmp), upstream)
+            finally:
+                upstream.shutdown()
+                thread.join()
+    report = {
+        **build_environment(args.envoy),
+        "server_sha256": hashlib.sha256(args.server.read_bytes()).hexdigest(),
+        "config_sha256": hashlib.sha256(CONFIG.read_bytes()).hexdigest(),
+        "reproduce": f"moon build --target native --release examples/server && python3 verification/run.py --samples {args.samples} --concurrency {args.concurrency}",
+        "cases": cases, "benchmark": measurements,
+    }
+    if args.output:
+        args.output.write_text(json.dumps(report, ensure_ascii=False) + "\n")
+    for case in cases:
+        print(case)
+    for mode, result in measurements.items():
+        print(mode, {k: v for k, v in result.items() if k != "latencies_us"})
+    if any(result["errors"] for result in measurements.values()):
+        raise SystemExit("benchmark returned errors")
+
+
+if __name__ == "__main__":
+    main()

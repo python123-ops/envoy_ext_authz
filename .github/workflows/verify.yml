@@ -1,0 +1,44 @@
+name: Verify Envoy authorization
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the tested MoonBit toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          version='1.0.0-rc1%2B3c0520448'
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 "https://cli.moonbitlang.com/binaries/$version/moonbit-linux-x86_64.tar.gz" -o moon.tar.gz
+          curl -fsSL --retry 3 "https://cli.moonbitlang.com/cores/core-$version.tar.gz" -o core.tar.gz
+          echo '113527a9037fe12e463e6ac1e7698116bf703730243096328e4ac7e2774307c0  moon.tar.gz' | sha256sum -c -
+          echo 'a3f7d82f1195e28ad9aad7b9b8b4cbca490cbf8146b306a376ea3beba4173751  core.tar.gz' | sha256sum -c -
+          mkdir -p "$HOME/.moon"
+          tar xf moon.tar.gz -C "$HOME/.moon"
+          tar xf core.tar.gz -C "$HOME/.moon/lib"
+          chmod +x "$HOME"/.moon/bin/* "$HOME/.moon/bin/internal/tcc"
+          export PATH="$HOME/.moon/bin:$PATH"
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+          moon -C "$HOME/.moon/lib/core" bundle --all --warn-list -a
+          moon update
+      - name: Build and test the native SDK
+        run: |
+          moon check --target native --deny-warn
+          moon test --target native
+          moon build --release --target native examples/server
+      - name: Verify with Envoy 1.40.2
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y python3-yaml
+          curl -fsSL --retry 3 https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.40.2-linux-x86_64 -o "$RUNNER_TEMP/envoy"
+          echo "1d64506e25c1844f146162ddb2ece7010fa4e784faddb40a079021491f1f03cc  $RUNNER_TEMP/envoy" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/envoy"
+          /usr/bin/python3 verification/run.py --envoy "$RUNNER_TEMP/envoy" --samples 500 --output "$RUNNER_TEMP/envoy-report.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: envoy-verification
+          path: ${{ runner.temp }}/envoy-report.json

@@ -1,0 +1,15 @@
+supported_targets = "native"
+
+import {
+  "jhshuai/moonpolicykit" @policy,
+  "moonbitlang/async",
+  "moonbitlang/async/http",
+  "moonbitlang/async/io",
+  "moonbitlang/async/stdio",
+  "moonbitlang/core/env",
+  "moonbitlang/core/string",
+  "python123-ops/envoy_ext_authz" @authz,
+  "python123-ops/envoy_ext_authz/transport",
+}
+
+pkgtype(kind: "executable")

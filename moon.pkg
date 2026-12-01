@@ -1,0 +1,13 @@
+import {
+  "moonbitlang/core/encoding/utf8",
+  "moonbitstack/moonrpc/proto",
+  "moonbitstack/moonvar/leb128",
+}
+
+import {
+  "moonbitlang/async",
+} for "wbtest"
+
+import {
+  "moonbitlang/async",
+} for "test"

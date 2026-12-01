@@ -1,0 +1,85 @@
+static_resources:
+  listeners:
+  - name: orders_gateway
+    address:
+      socket_address: { address: 127.0.0.1, port_value: 19000 }
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: orders
+          common_http_protocol_options:
+            headers_with_underscores_action: REJECT_REQUEST
+          access_log:
+          - name: envoy.access_loggers.stdout
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+              log_format:
+                text_format_source:
+                  inline_string: "gateway %RESPONSE_CODE% %RESPONSE_CODE_DETAILS%\n"
+          route_config:
+            name: orders
+            virtual_hosts:
+            - name: orders_with_route_permissions
+              domains: ["orders.example.test"]
+              typed_per_filter_config:
+                envoy.filters.http.ext_authz:
+                  "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                  check_settings:
+                    context_extensions: { resource: orders, permission: read }
+              routes:
+              - match: { path: "/orders/view" }
+                route: { cluster: upstream }
+              - match: { path: "/orders/manage" }
+                route: { cluster: upstream }
+                typed_per_filter_config:
+                  envoy.filters.http.ext_authz:
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                    check_settings:
+                      context_extensions: { permission: manage }
+            - name: orders
+              domains: ["*"]
+              routes:
+              - match: { prefix: "/" }
+                route: { cluster: upstream }
+          http_filters:
+          - name: envoy.filters.http.ext_authz
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+              transport_api_version: V3
+              encode_raw_headers: true
+              validate_mutations: true
+              failure_mode_allow: false
+              status_on_error: { code: ServiceUnavailable }
+              grpc_service:
+                envoy_grpc: { cluster_name: authz }
+                timeout: 0.5s
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+  - name: authz
+    connect_timeout: 0.5s
+    type: STATIC
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config: { http2_protocol_options: {} }
+    load_assignment:
+      cluster_name: authz
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address: { address: 127.0.0.1, port_value: 19001 }
+  - name: upstream
+    connect_timeout: 0.5s
+    type: STATIC
+    load_assignment:
+      cluster_name: upstream
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address: { address: 127.0.0.1, port_value: 19002 }

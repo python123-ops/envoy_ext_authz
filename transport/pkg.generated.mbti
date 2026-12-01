@@ -1,0 +1,35 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "python123-ops/envoy_ext_authz/transport"
+
+import {
+  "moonbitlang/core/debug",
+  "moonbitstack/moonrpc/net",
+  "python123-ops/envoy_ext_authz",
+}
+
+// Values
+pub fn new_async_server(@envoy_ext_authz.AsyncService, policy_timeout_ms? : Int32, max_in_flight? : Int32) -> @net.GrpcServer raise AsyncServerConfigError
+
+pub fn new_server(@envoy_ext_authz.Service) -> @net.GrpcServer
+
+pub async fn serve(@envoy_ext_authz.Service, host? : String, port? : Int32) -> Unit
+
+// Errors
+#derive(@debug.Debug)
+pub(all) suberror AsyncServerConfigError {
+  InvalidPolicyTimeout
+  InvalidMaxInFlight
+}
+
+// Types and methods
+pub struct Readiness {
+  // private fields
+}
+pub fn Readiness::new() -> Self
+pub fn Readiness::new_async_server(Self, @envoy_ext_authz.AsyncService, policy_timeout_ms? : Int32, max_in_flight? : Int32) -> @net.GrpcServer raise AsyncServerConfigError
+pub fn Readiness::new_server(Self, @envoy_ext_authz.Service) -> @net.GrpcServer
+pub fn Readiness::set_ready(Self, Bool) -> Unit
+
+// Type aliases
+
+// Traits

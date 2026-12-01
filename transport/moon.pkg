@@ -1,0 +1,15 @@
+supported_targets = "native"
+
+import {
+  "python123-ops/envoy_ext_authz" @authz,
+  "moonbitlang/async",
+  "moonbitlang/core/bench",
+  "moonbitstack/moonrpc/service" @health,
+  "moonbitstack/moonrpc/net" @grpc,
+  "moonbitstack/moonrpc/stream",
+  "moonbitstack/moonrpc/wire",
+}
+
+import {
+  "moonbitlang/async/io",
+} for "wbtest"

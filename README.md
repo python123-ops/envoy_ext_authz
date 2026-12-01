@@ -1,0 +1,160 @@
+# envoy_ext_authz
+
+在 MoonBit 中实现授权策略，由 Envoy 在转发请求前执行。这个 SDK 实现原生 v3 gRPC 方法 `/envoy.service.auth.v3.Authorization/Check`。示例让 Alice 读取 Acme 的订单，让 Bob 读取另一个租户的订单，并把经过验证的身份写入上游请求。[Envoy 协议](https://www.envoyproxy.io/docs/envoy/latest/api-v3/service/auth/v3/external_auth.proto)
+
+## 接入服务
+
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。仓库中的 `0.1.0-rc.4` 还支持异步策略、路由权限配置和就绪探测。使用 rc.4 源码时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.4` 的依赖。安装已发布版本的命令如下。
+
+```sh
+moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
+```
+
+在 Native 服务的 `moon.pkg` 中导入两个包。业务代码可以直接调用根包的 `Service::check` 处理原始 protobuf 消息，或通过 `transport` 启动 gRPC 服务。
+
+```moonbit
+supported_targets = "native"
+
+import {
+  "python123-ops/envoy_ext_authz" @authz,
+  "python123-ops/envoy_ext_authz/transport",
+}
+```
+
+下面的函数接收项目已有的凭据验证和权限检查函数。身份取自验证结果，上游使用 `x-authenticated-user` 读取该身份。
+
+```moonbit
+async fn run_gateway_policy(
+  authenticate : (String) -> String?,
+  permitted : (String, String, String) -> Bool,
+) -> Unit {
+  let service = @authz.Service::new(
+    req => {
+      guard req.headers.get("authorization") is Some(credential) else { return Deny(401) }
+      guard authenticate(credential) is Some(user) else { return Deny(401) }
+      guard permitted(user, req.http_method, req.path) else { return Deny(403) }
+      Allow([("x-authenticated-user", user)])
+    },
+    allowed_headers=["authorization"],
+    identity_headers=["x-authenticated-user"],
+  )
+  @transport.serve(service, host="127.0.0.1", port=19001)
+}
+```
+
+`Service` 适合读取本地公钥、内存关系表或定期更新的快照。调用方需要管理监听器和优雅停机时，可通过 `@transport.new_server(service)` 获取已设置单消息上限的 `GrpcServer`。[公共接口](pkg.generated.mbti) · [传输接口](transport/pkg.generated.mbti)
+
+## 查询外部权限服务
+
+`AsyncService` 允许策略等待数据库或 HTTP 服务。下例将策略执行时限设为 350 ms，同一个服务器实例最多同时执行两个策略。在一个策略等待响应期间，其他 gRPC 流仍可完成鉴权。
+
+```moonbit
+async fn run_directory_service(policy : async (@authz.Request) -> @authz.Decision) -> Unit {
+  let service = @authz.AsyncService::new(
+    policy,
+    allowed_headers=["authorization"],
+    identity_headers=["x-authenticated-user"],
+  )
+  let server = @transport.new_async_server(service, policy_timeout_ms=350, max_in_flight=2)
+  server.serve(host="127.0.0.1", port=19001)
+}
+```
+
+默认限额为 250 ms 和每个服务器实例 64 个执行中的策略。并发名额用完时立即返回 gRPC `RESOURCE_EXHAUSTED`。策略执行超时返回 `DEADLINE_EXCEEDED`，依赖失败或显式返回 `Unavailable` 对应 `UNAVAILABLE`。示例网关将三者转成 HTTP 503，权限不足仍返回 403。直接调用 `AsyncService::check` 时，时限和并发预算由调用者管理。
+
+异步策略中的网络 I/O 支持结构化取消。客户端断开或 RPC 到期会取消等待并释放名额。CPU 密集计算需要自行让出执行权。异步 Check 通过 moonrpc 的 `Pushed` 处理器分发，授权前置检查应写入策略回调，moonrpc 的同步 unary 拦截器不参与这条调用路径。[异步传输实现](transport/async_server.mbt)
+
+下游模块若使用 `async test` 编写黑盒测试，在 `moon.mod` 中声明 `moonbitlang/async@0.22.5`，并在测试所在包的 `moon.pkg` 加入 `import { "moonbitlang/async" } for "test"`。这样本版工具链生成的 Native 测试入口能启动异步运行时。
+
+## 让 Envoy 路由指定权限
+
+同一个授权服务可以保护多个路由。网关在 `check_settings.context_extensions` 中给路由配置资源和所需权限，策略根据已验证的用户身份检查这项权限。`Service::with_context` 和 `AsyncService::with_context` 都将 `allowed_context_keys` 选中的键作为第二个参数传给策略。键名区分大小写，`route.get(key)` 对缺失键返回 `None`，对显式配置的空串返回 `Some("")`。客户端同名请求头只能出现在 `req.headers` 中。已有的单参数策略可继续使用 `Service::new` 和 `AsyncService::new`。
+
+```moonbit
+async fn run_route_service(
+  authenticate : (String) -> String?,
+  permits : (String, String, String) -> Bool,
+) -> Unit {
+  let service = @authz.Service::with_context(
+    (req, route) => {
+      guard req.headers.get("authorization") is Some(credential) else { return Deny(401) }
+      guard authenticate(credential) is Some(user) else { return Deny(401) }
+      guard route.get("resource") is Some(resource) && resource != "" else { return Deny(403) }
+      guard route.get("permission") is Some(permission) && permission != "" else { return Deny(403) }
+      guard permits(user, resource, permission) else { return Deny(403) }
+      Allow([("x-authenticated-user", user)])
+    },
+    allowed_context_keys=["resource", "permission"],
+    allowed_headers=["authorization"],
+    identity_headers=["x-authenticated-user"],
+  )
+  @transport.serve(service, host="127.0.0.1", port=19001)
+}
+```
+
+示例虚拟主机 `orders.example.test` 配置 `resource=orders`、`permission=read`。`/orders/view` 继承这两项，`/orders/manage` 将 `permission` 覆盖为 `manage`。Alice 只有读取权限，Bob 同时拥有读取和管理权限。命中缺少配置的虚拟主机时，示例策略对已验证用户返回 403。鉴权服务的 gRPC 监听端应只接受可信网关的请求，因为路由上下文由该连接的调用方提供。[Envoy 配置语义](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/http/ext_authz/v3/ext_authz.proto#envoy-v3-api-field-extensions-filters-http-ext-authz-v3-checksettings-context-extensions) · [示例策略](examples/server/policy.mbt) · [路由验收结果](verification/route-results.json)
+
+## 在策略就绪后接收流量
+
+策略依赖密钥或权限快照时，可以先启动监听，让网关探测服务。为每个需要独立切换的实例创建 `@transport.Readiness::new()`，再用 `readiness.new_server(service)` 或 `readiness.new_async_server(service)` 创建服务器。初始状态是 `NOT_SERVING`。应用成功装载策略后调用 `readiness.set_ready(true)`，网关即可通过标准 gRPC 健康检查发现该实例。探测支持 `Health/Check` 与 `Health/Watch`，服务名可填写 `envoy.service.auth.v3.Authorization` 或空字符串。[gRPC 健康检查](https://grpc.io/docs/guides/health-checking/)
+
+准备下线时先调用 `readiness.set_ready(false)`。此时即使网关还没发出下一次探测，SDK 也会在执行策略前对新鉴权调用返回 `UNAVAILABLE`。已经开始的异步策略仍按原有时限完成。服务可以重新就绪，也可以由应用关闭监听。直接调用 `Service::check` 或 `AsyncService::check` 的程序自行管理就绪状态。
+
+在 Envoy 的 `authz` 集群中加入以下字段，并保留 ext_authz 过滤器的 `failure_mode_allow: false`。单实例部署将 `healthy_panic_threshold` 设为零后，网关在所有实例都不健康时返回配置的错误响应。以下是接入示例，联调脚本将间隔缩短到 200 ms 以验证切换。[Envoy 健康检查配置](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/core/v3/health_check.proto) · [联调脚本](verification/run.py)
+
+```yaml
+health_checks:
+  - timeout: 1s
+    interval: 2s
+    no_traffic_interval: 2s
+    healthy_threshold: 1
+    unhealthy_threshold: 1
+    grpc_health_check:
+      service_name: envoy.service.auth.v3.Authorization
+common_lb_config:
+  healthy_panic_threshold: { value: 0 }
+  update_merge_window: 0s
+```
+
+示例关闭了健康状态更新的合并窗口，使 Envoy 将探测结果及时传给负责选取实例的工作线程。使用默认的 1 秒合并窗口时，验收中曾出现管理接口已显示实例退出、工作线程仍向该实例发起鉴权的情况。在下一次探测和状态传播完成前，刚停止接流的 SDK 会对这些请求返回 `UNAVAILABLE`。[Envoy 集群更新配置](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/cluster/v3/cluster.proto#envoy-v3-api-field-config-cluster-v3-cluster-commonlbconfig-update-merge-window)
+
+## 运行订单示例
+
+```sh
+moon update
+moon test --target native
+moon build --target native --release examples/server
+python3 verification/run.py
+```
+
+最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，依次运行 `simple`、`tenant`、`async`、`route` 和 `readiness` 五种模式。脚本需要 Python 3、PyYAML 和 Envoy 1.40.2，可用 `--envoy` 指定可执行文件。测试占用本机端口 19000–19004，以及一个随机分配的回环管理端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
+
+`route` 验收使用 `Host: orders.example.test`，会在调整网关配置后重复发送同一请求。`readiness` 验收则启动两个鉴权实例，检查网关识别的健康实例数，以及第一个实例停止接流、退出后订单请求能否到达上游。单独运行 `moon run examples/server --target native -- readiness` 后，在标准输入逐行输入 `ready`、`drain`、`ready` 即可切换状态，关闭输入后进程退出。可在 `readiness` 后传入第二个实例的端口。[就绪控制示例](examples/server/readiness.mbt) · [就绪探测验收结果](verification/readiness-results.json)
+
+在 `async` 模式中，授权服务先验证演示凭据，再向固定的本机权限目录查询该主体所属租户。请求使用 `GET /allow/alice` 或 `GET /allow/bob`，目录只接收主体标识。目录返回 404 表示该主体没有授权，目录停机、响应不合法或查询超时则报告服务故障。联调脚本会挂起 Alice 的查询，检查 Bob 能否同时访问自己的订单，以及名额用尽时新请求是否抵达目录或上游。示例凭据仅供本机演示。[目录策略](examples/server/directory.mbt) · [异步验收结果](verification/async-results.json)
+
+| 策略结果 | 网关行为 |
+|---|---|
+| `Allow(headers)` | 将本次给出的身份头覆盖写入上游。对声明过但本次未给出的身份头，要求 Envoy 删除客户端值。 |
+| `Deny(401)`、`Deny(403)` | 将鉴权拒绝返回客户端，上游收不到请求。 |
+| `Unavailable`、无效策略输出、服务超时或停机 | 走 gRPC 或网关错误路径。随附配置在这些情况下拒绝转发并返回 503。 |
+
+## 部署与兼容性
+
+- 已验证的组合为 MoonBit `1.0.0-rc1+3c0520448`、moonrpc `0.22.3`、MoonPolicyKit `0.2.0` 和 Envoy `1.40.2` 的 HTTP ext_authz 过滤器。Native 单元测试覆盖 Windows 和 Linux，网关联调在 Linux 运行。Istio 和 Envoy Gateway 提供同协议接入点，本版本的实测对象是独立 Envoy。[Istio 对接文档](https://istio.io/latest/docs/tasks/security/authorization/authz-custom/) · [Envoy Gateway 对接文档](https://gateway.envoyproxy.io/docs/tasks/security/ext-auth/)
+- 策略读取 HTTP 方法、Envoy 提供的原始请求目标（可能含查询串）、显式选定的小写请求头，以及通过 `with_context` 声明的路由配置键。请求体、动态元数据、网络层过滤器和路由重写不在本版接口范围内。按 URL 授权时，策略与业务服务应采用一致的路径解释规则。
+- 使用 `encode_raw_headers: true` 保留独立的原始头。重复的策略输入头和重复的鉴权头会被拒绝。旧版字符串映射已合并同名值，SDK 会拒绝含逗号的 Authorization 值；合法 Digest 凭据请使用原始头模式。
+- 身份输出仅接受声明过的 `x-auth-*` 或 `x-authenticated-*` 小写名称。业务上游只信任这些头，并限制直接访问上游的网络路径。随附配置拒绝带下划线的请求头，以适配会对头名作归一化的后端。
+- 默认监听使用本机明文 HTTP/2，适用于可信的本地 Envoy。跨主机部署需保护该跳的传输与访问权限。64 KiB 限额作用于单条消息和 SDK 解码输入，moonrpc 对压缩输入和多条消息的缓冲不提供整条连接的内存硬上限。
+
+`verification` 下保留了各版本当时的实测结果。rc.1 的 `linux-results.json` 含 11 个场景和延迟基线，rc.2 的 `async-results.json` 含 23 个场景，rc.3 的 `route-results.json` 含 32 个场景，rc.4 的 `readiness-results.json` 含 41 个场景。
+
+## 性能复现
+
+```sh
+python3 verification/run.py --samples 2000 --concurrency 8 --output _build/envoy-latency.json
+```
+
+脚本在相同 Envoy 配置、上游和请求下比较同步租户策略与关闭外部鉴权的结果。每组预热后，经 8 个客户端并发发送 2,000 个请求。仓库保存的 `linux-results.json` 是 rc.1 的本机回环基线，包含 Envoy 和 Python 测试上游的耗时。[同步策略基线](verification/linux-results.json) · [Linux CI](.github/workflows/verify.yml)
+
+本项目采用 Apache-2.0 许可证。[LICENSE](LICENSE)
