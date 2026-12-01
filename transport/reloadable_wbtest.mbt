@@ -5,40 +5,47 @@ let reload_request_prefix = b"\x0a!\x22\x1f\x12\x1d\x12\x03GET\x1a\x12\x0a\x0dau
 ///|
 async test "sync reload changes the Bearer realm on the same serving connection" {
   let ready = Readiness::new()
+  let metrics = @authz.CheckMetrics::new()
   let mut old_calls = 0
   let mut new_calls = 0
   let old = @authz.Service::new(
-    req => {
-      old_calls += 1
-      if req.headers.get("authorization") == Some("t") {
-        Deny(401)
-      } else {
-        Unavailable
-      }
-    },
-    allowed_headers=["authorization"],
-    identity_headers=[],
-  ).with_bearer_challenge("old")
+      req => {
+        old_calls += 1
+        if req.headers.get("authorization") == Some("t") {
+          Deny(401)
+        } else {
+          Unavailable
+        }
+      },
+      allowed_headers=["authorization"],
+      identity_headers=[],
+    )
+    .with_bearer_challenge("old")
+    .with_metrics(metrics)
   let next = @authz.Service::new(
-    req => {
-      new_calls += 1
-      if req.headers.is_empty() {
-        Deny(401)
-      } else {
-        Unavailable
-      }
-    },
-    allowed_headers=[],
-    identity_headers=[],
-  ).with_bearer_challenge("new")
+      req => {
+        new_calls += 1
+        if req.headers.is_empty() {
+          Deny(401)
+        } else {
+          Unavailable
+        }
+      },
+      allowed_headers=[],
+      identity_headers=[],
+    )
+    .with_bearer_challenge("new")
+    .with_metrics(metrics)
   let handle = new_reloadable_server(old, readiness=ready)
   with_async_channel(handle.server, (channel, _) => {
     let input = reload_request_prefix + b"a"
     // xds-protos 1.86.0 CheckResponse, HTTP 401 with one overwrite-or-add challenge.
     let prefix = b"\x0a\x02\x08\x10\x121\x0a\x03\x08\x91\x03\x12*\x0a&\x0a\x10www-authenticate\x12\x12Bearer realm=\x22"
     let suffix = b"\x22\x18\x02"
+    let initial = metrics.prometheus_text()
     assert_health_state(channel, b"\x08\x02")
     assert_eq(channel.unary(check_path, input).grpc_status, 14)
+    assert_eq(metrics.prometheus_text(), initial)
     ready.set_ready(true)
     assert_eq(channel.unary(check_path, input).one(), prefix + b"old" + suffix)
     handle.replace_service(next)
@@ -48,6 +55,8 @@ async test "sync reload changes the Bearer realm on the same serving connection"
     assert_eq(channel.unary(check_path, input).one(), prefix + b"old" + suffix)
     assert_eq(old_calls, 2)
     assert_eq(new_calls, 1)
+    assert_eq(metrics.snapshot().unauthenticated, 3UL)
+    assert_eq(metrics.snapshot().in_flight, 0UL)
   })
 }
 

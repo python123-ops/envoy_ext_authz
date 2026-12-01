@@ -35,6 +35,7 @@ test "async server requires positive capacity and timeout" {
 
 ///|
 async test "a late policy result is discarded even when its callback did not yield" {
+  let metrics = @authz.CheckMetrics::new()
   let service = @authz.AsyncService::new(
     _ => {
       let start = @bench.monotonic_clock_start()
@@ -47,11 +48,17 @@ async test "a late policy result is discarded even when its callback did not yie
     allowed_headers=[],
     identity_headers=[],
   )
-  let server = new_async_server(service, policy_timeout_ms=5)
+  let server = new_async_server(
+    service.with_metrics(metrics),
+    policy_timeout_ms=5,
+  )
   with_async_channel(server, (channel, _port) => {
     let reply = channel.unary(check_path, request_prefix + b"a")
     assert_eq(reply.grpc_status, 4)
     assert_true(reply.messages.is_empty())
+    // The policy finished before the transport discarded its late result.
+    assert_eq(metrics.snapshot().allowed, 1UL)
+    assert_eq(metrics.snapshot().cancelled, 0UL)
   })
 }
 
@@ -111,6 +118,7 @@ async test "an awaiting Check allows independent streams to finish; policy failu
 
 ///|
 async test "overload is shared across connections and the policy deadline frees its slot" {
+  let metrics = @authz.CheckMetrics::new()
   let entered : @async.Queue[Unit] = @async.Queue::Queue(kind=Unbounded)
   let blocked : @async.Queue[Unit] = @async.Queue::Queue(kind=Unbounded)
   let mut cleaned = false
@@ -128,7 +136,11 @@ async test "overload is shared across connections and the policy deadline frees 
     allowed_headers=[],
     identity_headers=[],
   )
-  let server = new_async_server(service, policy_timeout_ms=600, max_in_flight=1)
+  let server = new_async_server(
+    service.with_metrics(metrics),
+    policy_timeout_ms=600,
+    max_in_flight=1,
+  )
   with_async_channel(server, (channel, port) => {
     @async.with_task_group(group => {
       let waiting = group.spawn(() => {
@@ -137,14 +149,20 @@ async test "overload is shared across connections and the policy deadline frees 
       entered.get()
       let other = @grpc.Channel::connect("127.0.0.1", port)
       defer other.close()
+      let before_overload = metrics.prometheus_text()
       let busy = other.unary(check_path, request_prefix + b"f")
       assert_eq(busy.grpc_status, 8)
       assert_true(busy.messages.is_empty())
+      assert_eq(metrics.prometheus_text(), before_overload)
       let expired = waiting.wait()
       assert_eq(expired.grpc_status, 4)
       assert_true(expired.messages.is_empty())
       assert_true(cleaned)
       assert_eq(other.unary(check_path, request_prefix + b"f").grpc_status, 0)
+      let completed = metrics.snapshot()
+      assert_eq(completed.cancelled, 1UL)
+      assert_eq(completed.allowed, 1UL)
+      assert_eq(completed.in_flight, 0UL)
     })
   })
 }

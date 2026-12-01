@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.14` 源码还支持异步策略、按版本热更新、检查点恢复、路由权限、就绪探测、Bearer 凭据处理和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户和角色，或路由要求的 OAuth 权限来授权。使用 rc.14 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.14` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.15` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、Bearer 凭据处理和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户和角色，或路由要求的 OAuth 权限来授权。使用 rc.15 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.15` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -361,6 +361,26 @@ moon run examples/server --target native -- reload-checkpoint order-checkpoint
 
 在标准输入依次提交 `1 acme=alice` 和 `2 empty`。收到 `applied 2` 后终止并重新启动服务，再提交 `1 acme=alice`，服务会返回 `stale 2`，订单仍返回 403。每个运行实例独占一个可信的本地目录。摘要用于发现文件损坏，目录写权限和备份恢复流程决定哪些策略文件可信。将旧备份覆盖到目录也会恢复旧版本号。本版验证覆盖进程被强制结束后重启，整机断电恢复和网络文件系统未做验收。[检查点示例](examples/server/checkpoint.mbt) · [传输接口](transport/pkg.generated.mbti)
 
+## 用 Prometheus 观察鉴权结果
+
+在服务启动时创建一个 `CheckMetrics`，用 `with_metrics` 把它接到同步或异步策略上。调用 `metrics.snapshot()` 可以读取各项 `UInt64` 计数，现有的 HTTP 管理端点可用 `metrics.prometheus_text()` 输出 Prometheus 文本。同一事件循环内可以共享计数器。热更新时给新旧策略传入同一个实例，计数会跨策略版本累计。进程重启后从零开始。
+
+```moonbit
+fn observe_orders(service : @authz.Service) -> (@authz.Service, @authz.CheckMetrics) {
+  let metrics = @authz.CheckMetrics::new()
+  (service.with_metrics(metrics), metrics)
+}
+```
+
+| 指标 | 记录内容 |
+|---|---|
+| `envoy_ext_authz_checks_total{outcome="…"}` | 每次结束的 SDK 检查计入一项。放行、401、403 对应 `allowed`、`unauthenticated`、`forbidden`。输入错误、输入超限、无效策略输出、策略不可用和异步取消分别对应 `invalid_request`、`request_too_large`、`invalid_decision`、`policy_unavailable`、`cancelled`。 |
+| `envoy_ext_authz_checks_in_flight` | 已进入 SDK、尚未结束的检查数，含正在等待后端的异步策略。 |
+
+这两项统计覆盖 `Service::check` 和 `AsyncService::check`。网关提前拒绝、服务未就绪、gRPC 消息在传输层超限、并发名额耗尽等情况，可结合 Envoy 指标和访问日志定位。已开始的异步策略在等待时被取消会计入 `cancelled`。如果策略一直同步运行并在超时后返回，SDK 记录策略结果，网关仍可能返回 503。指标只使用固定的结果标签，路径、租户、用户、请求头和错误详情均不会进入时间序列。[Envoy 过滤器统计](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_authz_filter#statistics)
+
+运行 `moon run examples/server --target native -- metrics`，再在另一个终端运行 `curl -fsS http://127.0.0.1:19006/metrics`。示例在独立的回环端口暴露指标，gRPC 鉴权仍监听 19001。经示例网关读取订单可观察放行和拒绝计数，请求 `/maintenance` 可观察策略故障。采集指标本身不触发鉴权。[指标端点示例](examples/server/metrics.mbt) · [Prometheus 文本格式](https://prometheus.io/docs/instrumenting/exposition_formats/)
+
 ## 运行订单示例
 
 ```sh
@@ -370,7 +390,7 @@ moon build --target native --release examples/server
 python3 verification/run.py
 ```
 
-最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`tenant`、`async`、`route`、`readiness`、`bearer`、`mtls`、`principal`、`jwt`、`scopes`、`roles`、`reload`、`reload-versioned`、`reload-checkpoint` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19005，以及一个随机分配的回环管理端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
+最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`tenant`、`async`、`route`、`readiness`、`bearer`、`mtls`、`principal`、`jwt`、`scopes`、`roles`、`reload`、`reload-versioned`、`reload-checkpoint`、`metrics` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19006，以及一个随机分配的回环管理端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
 
 `route` 验收使用 `Host: orders.example.test`，会在调整网关配置后重复发送同一请求。`readiness` 验收则启动两个鉴权实例，检查网关识别的健康实例数，以及第一个实例停止接流、退出后订单请求能否到达上游。单独运行 `moon run examples/server --target native -- readiness` 后，在标准输入逐行输入 `ready`、`drain`、`ready` 即可切换状态，关闭输入后进程退出。可在 `readiness` 后传入第二个实例的端口。[就绪控制示例](examples/server/readiness.mbt) · [就绪探测验收结果](verification/readiness-results.json)
 
@@ -405,6 +425,8 @@ rc.12 通过了 150 个场景。新增 17 个热更新场景使用同一进程�
 rc.13 通过了 163 个场景。新增 13 个版本更新场景中，版本 2 撤权后，迟到的版本 1 和内容冲突的版本 2 均未恢复 Alice 的权限。版本 3 的无效快照被拒绝，修正后以同一版本重新提交成功。8 个被拒绝的订单请求均未到达上游。[rc.13 联调结果](verification/versioned-policy-results.json)
 
 rc.14 通过了 174 个场景。新增 11 个检查点场景使用同一台 Envoy。撤权后强制结束并重启鉴权进程，Alice 再次读取订单仍收到 403。随后授予 Bob 读取权限，收到更新回执后立即强制结束进程，重启后 Bob 仍能访问。检查点缺失或校验失败时，进程以非零状态退出，网关返回 503，两次请求均未到达上游。[rc.14 联调结果](verification/checkpoint-results.json)
+
+rc.15 通过了 179 个场景。新增验收分别触发 200、401、403 和 503，四种结果各自增加对应计数一次。只有 200 到达上游，上游收到确认的身份和已移除凭据的请求。重复抓取指标、访问未知路径以及使用错误的 HTTP 方法均未改变计数。[rc.15 联调结果](verification/check-metrics-results.json)
 
 ## 性能复现
 

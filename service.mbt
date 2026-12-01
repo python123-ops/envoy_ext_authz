@@ -103,6 +103,7 @@ priv struct ServiceConfig {
   read_source_principal : Bool
   bearer_challenge : String?
   remove_authorization : Bool
+  metrics : CheckMetrics?
 }
 
 ///|
@@ -149,6 +150,7 @@ fn ServiceConfig::new(
     read_source_principal: false,
     bearer_challenge: None,
     remove_authorization: false,
+    metrics: None,
   }
 }
 
@@ -284,6 +286,49 @@ fn ServiceConfig::response(
 }
 
 ///|
+fn CheckError::outcome(self : CheckError) -> CheckOutcome {
+  match self {
+    InvalidRequest => CheckInvalidRequest
+    RequestTooLarge => CheckRequestTooLarge
+    InvalidDecision => CheckInvalidDecision
+    PolicyUnavailable => CheckPolicyUnavailable
+  }
+}
+
+///|
+fn ServiceConfig::measured_response(
+  self : ServiceConfig,
+  decision : Decision,
+) -> (Bytes, CheckOutcome) raise CheckError {
+  let bytes = self.response(decision)
+  let outcome = match decision {
+    Allow(_) => CheckAllowed
+    Deny(401) => CheckUnauthenticated
+    Deny(403) => CheckForbidden
+    Deny(_) => CheckInvalidDecision
+    Unavailable => CheckPolicyUnavailable
+  }
+  (bytes, outcome)
+}
+
+///|
+fn CheckMetrics::finish_check(
+  self : CheckMetrics,
+  result : Result[(Bytes, CheckOutcome), CheckError],
+) -> Bytes raise CheckError {
+  match result {
+    Ok((bytes, outcome)) => {
+      self.finish(outcome)
+      bytes
+    }
+    Err(error) => {
+      self.finish(error.outcome())
+      raise error
+    }
+  }
+}
+
+///|
 /// Declare the incoming headers the policy reads and the identity headers it owns.
 pub fn Service::new(
   policy : (Request) -> Decision,
@@ -381,15 +426,33 @@ pub fn Service::with_jwt_fields(
 }
 
 ///|
-/// Evaluate the serialized Envoy v3 CheckRequest.
-pub fn Service::check(self : Service, data : Bytes) -> Bytes raise CheckError {
+fn Service::evaluate(self : Service, data : Bytes) -> Decision raise CheckError {
   let (request, attributes) = self.config.request(data)
-  let decision = match self.policy {
+  match self.policy {
     Standard(policy) => policy(request, attributes)
     WithJwt(selection, policy) =>
       policy(request, attributes, selection.decode(data))
   }
-  self.config.response(decision)
+}
+
+///|
+/// Evaluate the serialized Envoy v3 CheckRequest.
+pub fn Service::check(self : Service, data : Bytes) -> Bytes raise CheckError {
+  guard self.config.metrics is Some(metrics) else {
+    return self.config.response(self.evaluate(data))
+  }
+  metrics.begin()
+  let result = Ok(self.config.measured_response(self.evaluate(data))) catch {
+    e => Err(e)
+  }
+  metrics.finish_check(result)
+}
+
+///|
+/// Return a service that records each check in the supplied metrics.
+/// Pass the same metrics to several services to aggregate their outcomes.
+pub fn Service::with_metrics(self : Service, metrics : CheckMetrics) -> Service {
+  { ..self, config: { ..self.config, metrics: Some(metrics), }, }
 }
 
 ///|
@@ -504,14 +567,12 @@ pub fn AsyncService::with_jwt_fields(
 }
 
 ///|
-/// Await the policy in the caller's task. Backend errors become PolicyUnavailable.
-/// Structured cancellation propagates through the suspended callback.
-pub async fn AsyncService::check(
+async fn AsyncService::evaluate(
   self : AsyncService,
   data : Bytes,
-) -> Bytes raise CheckError {
+) -> Decision raise CheckError {
   let (request, attributes) = self.config.request(data)
-  let decision = match self.policy {
+  match self.policy {
     Standard(policy) =>
       policy(request, attributes) catch {
         _ => raise PolicyUnavailable
@@ -523,7 +584,37 @@ pub async fn AsyncService::check(
       }
     }
   }
-  self.config.response(decision)
+}
+
+///|
+/// Await the policy in the caller's task. Backend errors become PolicyUnavailable.
+/// Structured cancellation propagates through the suspended callback.
+pub async fn AsyncService::check(
+  self : AsyncService,
+  data : Bytes,
+) -> Bytes raise CheckError {
+  guard self.config.metrics is Some(metrics) else {
+    return self.config.response(self.evaluate(data))
+  }
+  metrics.begin()
+  // Cancellation unwinds the task before it can hand a result to finish_check.
+  let mut evaluating = true
+  defer (if evaluating { metrics.finish(CheckCancelled) })
+  let result = Ok(self.config.measured_response(self.evaluate(data))) catch {
+    e => Err(e)
+  }
+  evaluating = false
+  metrics.finish_check(result)
+}
+
+///|
+/// Return an async service that records in-flight checks and their outcomes in
+/// the supplied metrics, including checks cancelled while the policy suspends.
+pub fn AsyncService::with_metrics(
+  self : AsyncService,
+  metrics : CheckMetrics,
+) -> AsyncService {
+  { ..self, config: { ..self.config, metrics: Some(metrics), }, }
 }
 
 ///|

@@ -1149,6 +1149,94 @@ def verify_checkpoint(args, tmp, upstream, envoy):
     return cases
 
 
+def verify_metrics(args, tmp, upstream, envoy):
+    counter = "envoy_ext_authz_checks_total"
+    gauge = "envoy_ext_authz_checks_in_flight"
+    outcomes = ("allowed", "unauthenticated", "forbidden", "invalid_request", "request_too_large",
+                "invalid_decision", "policy_unavailable", "cancelled")
+    series = {f'{counter}{{outcome="{outcome}"}}': outcome for outcome in outcomes}
+    series[gauge] = "in_flight"
+    marker = "metrics-probe-4ec7"
+    host = "metrics-client.example.test"
+    common = {"Host": host, "x-request-reference": marker, "x-authenticated-user": "metrics-forged-user"}
+
+    def fetch(path, method="GET"):
+        conn = http.client.HTTPConnection("127.0.0.1", 19006, timeout=3)
+        try:
+            conn.request(method, path)
+            response = conn.getresponse()
+            return response, response.read()
+        finally:
+            conn.close()
+
+    def scrape():
+        response, body = fetch("/metrics")
+        headers = response.headers
+        if (response.status != 200 or len(headers.get_all("Content-Type", [])) != 1
+                or headers.get_content_type() != "text/plain" or headers.get_param("version") != "0.0.4"
+                or headers.get_content_charset() != "utf-8"):
+            raise AssertionError("metrics: expected HTTP 200 and Prometheus text format 0.0.4 in UTF-8")
+        text = body.decode("utf-8")
+        if any(value in text for value in (marker, host, common["x-authenticated-user"], "alice", "bob",
+                                           ORDER, "/maintenance")):
+            raise AssertionError("metrics exposed identifying request data")
+        lines = text.splitlines()
+        if (not text.endswith("\n") or f"# TYPE {counter} counter" not in lines
+                or f"# TYPE {gauge} gauge" not in lines):
+            raise AssertionError("metrics: missing counter/gauge type or final newline")
+        values = {}
+        for line in lines:
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            if len(parts) != 2 or parts[0] not in series or not re.fullmatch(r"[0-9]+", parts[1]):
+                raise AssertionError("metrics: unexpected series, labels or value")
+            name = series[parts[0]]
+            if name in values:
+                raise AssertionError("metrics: duplicate series")
+            values[name] = int(parts[1])
+        if set(values) != set(series.values()) or values["in_flight"] != 0:
+            raise AssertionError("metrics: incomplete series or checks still in flight")
+        return values
+
+    cases = []
+    with running([str(args.server), "metrics"], tmp / "metrics-authz.log", 19001):
+        with running(envoy + [str(CONFIG)], tmp / "metrics-envoy.log", 19000):
+            previous = scrape()
+            for outcome, status, path, auth in [
+                ("allowed", 200, ORDER, HEADERS),
+                ("unauthenticated", 401, ORDER, {}),
+                ("forbidden", 403, ORDER, {"Authorization": "Bearer bob-demo"}),
+                ("policy_unavailable", 503, "/maintenance", HEADERS),
+            ]:
+                case = verify_request(upstream, "metrics count " + outcome, status, path=path,
+                                      headers={**auth, **common}, user="alice" if status == 200 else None,
+                                      upstream_authorization=False if status == 200 else None)
+                current = scrape()
+                if current != {**previous, outcome: previous[outcome] + 1}:
+                    raise AssertionError(f"metrics: unexpected counter changes for {outcome}")
+                cases.append({**case, "outcome": outcome, "counter_before": previous[outcome],
+                              "counter_after": current[outcome], "checks_in_flight": current["in_flight"]})
+                previous = current
+
+            before = upstream.requests
+            response, _ = fetch("/unknown")
+            if response.status != 404:
+                raise AssertionError(f"metrics: unknown path returned {response.status}")
+            method_response, _ = fetch("/metrics", "POST")
+            if method_response.status != 405 or method_response.headers.get_all("Allow", []) != ["GET"]:
+                raise AssertionError("metrics: POST must return HTTP 405 with Allow: GET")
+            after = scrape()
+            if after != previous or scrape() != after or upstream.requests != before:
+                raise AssertionError("metrics HTTP traffic changed counters or reached the upstream")
+            counts = {outcome: after[outcome] for outcome in outcomes}
+            cases.append({"case": "metrics scrapes and rejected HTTP requests leave authorization counts unchanged",
+                          "http": 200, "unknown_path_http": response.status, "method_http": method_response.status,
+                          "counters": counts,
+                          "checks_in_flight": after["in_flight"], "upstream_requests": upstream.requests - before})
+    return cases
+
+
 def benchmark(count, workers, expected_identity):
     def batch(size):
         samples = []
@@ -1268,6 +1356,7 @@ def verify(args, tmp, upstream):
     cases.extend(verify_reload(args, tmp, upstream, envoy))
     cases.extend(verify_versioned_reload(args, tmp, upstream, envoy))
     cases.extend(verify_checkpoint(args, tmp, upstream, envoy))
+    cases.extend(verify_metrics(args, tmp, upstream, envoy))
     if args.samples:
         config = yaml.safe_load(CONFIG.read_text())
         manager = http_manager(config)

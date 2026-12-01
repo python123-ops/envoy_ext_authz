@@ -57,7 +57,27 @@ pub fn AsyncService::with_bearer_challenge(Self, String) -> Self raise BearerRea
 pub fn AsyncService::with_context(async (Request, Map[String, String]) -> Decision, allowed_context_keys~ : Array[String], allowed_headers~ : Array[String], identity_headers~ : Array[String]) -> Self raise RouteConfigurationError
 pub fn AsyncService::with_jwt_claims(async (Request, PolicyAttributes, Map[String, String]) -> Decision, payload_key~ : String, allowed_claims~ : Array[String], allowed_headers~ : Array[String], identity_headers~ : Array[String], allowed_context_keys? : Array[String]) -> Self raise JwtConfigurationError
 pub fn AsyncService::with_jwt_fields(async (Request, PolicyAttributes, JwtFields) -> Decision, payload_key~ : String, string_claims~ : Array[String], string_list_claims~ : Array[String], allowed_headers~ : Array[String], identity_headers~ : Array[String], allowed_context_keys? : Array[String]) -> Self raise JwtConfigurationError
+pub fn AsyncService::with_metrics(Self, CheckMetrics) -> Self
 pub fn AsyncService::without_upstream_authorization(Self) -> Self
+
+pub struct CheckMetrics {
+  // private fields
+}
+pub fn CheckMetrics::new() -> Self
+pub fn CheckMetrics::prometheus_text(Self) -> String
+pub fn CheckMetrics::snapshot(Self) -> CheckMetricsSnapshot
+
+pub struct CheckMetricsSnapshot {
+  allowed : UInt64
+  unauthenticated : UInt64
+  forbidden : UInt64
+  invalid_request : UInt64
+  request_too_large : UInt64
+  invalid_decision : UInt64
+  policy_unavailable : UInt64
+  cancelled : UInt64
+  in_flight : UInt64
+}
 
 pub(all) enum Decision {
   Allow(Array[(String, String)])
@@ -99,6 +119,7 @@ pub fn Service::with_bearer_challenge(Self, String) -> Self raise BearerRealmErr
 pub fn Service::with_context((Request, Map[String, String]) -> Decision, allowed_context_keys~ : Array[String], allowed_headers~ : Array[String], identity_headers~ : Array[String]) -> Self raise RouteConfigurationError
 pub fn Service::with_jwt_claims((Request, PolicyAttributes, Map[String, String]) -> Decision, payload_key~ : String, allowed_claims~ : Array[String], allowed_headers~ : Array[String], identity_headers~ : Array[String], allowed_context_keys? : Array[String]) -> Self raise JwtConfigurationError
 pub fn Service::with_jwt_fields((Request, PolicyAttributes, JwtFields) -> Decision, payload_key~ : String, string_claims~ : Array[String], string_list_claims~ : Array[String], allowed_headers~ : Array[String], identity_headers~ : Array[String], allowed_context_keys? : Array[String]) -> Self raise JwtConfigurationError
+pub fn Service::with_metrics(Self, CheckMetrics) -> Self
 pub fn Service::without_upstream_authorization(Self) -> Self
 
 // Type aliases

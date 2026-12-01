@@ -59,6 +59,27 @@ async fn main {
     serve_checkpoint_orders(directory)
     return
   }
+  if args is [_, "metrics"] {
+    let metrics = @authz.CheckMetrics::new()
+    let service = @authz.Service::new(
+        request => {
+          if request.path == "/maintenance" {
+            Unavailable
+          } else {
+            simple_policy(request)
+          }
+        },
+        allowed_headers~,
+        identity_headers~,
+      )
+      .without_upstream_authorization()
+      .with_metrics(metrics)
+    @async.any([
+      () => @transport.serve(service, host="127.0.0.1", port=19001),
+      () => serve_metrics(metrics),
+    ])
+    return
+  }
   if args is [_, "readiness", ..] {
     let port = match args {
       [_, _] => 19001
@@ -124,7 +145,7 @@ async fn main {
       ).without_upstream_authorization()
     _ =>
       fail(
-        "Usage: server simple | bearer | tenant | async | route | principal | jwt | scopes | roles | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
+        "Usage: server simple | bearer | tenant | async | route | principal | jwt | scopes | roles | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
       )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)
