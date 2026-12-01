@@ -28,6 +28,7 @@ CONFIG = Path(__file__).with_name("envoy.yaml")
 IDENTITY_CONFIG = Path(__file__).resolve().parents[1] / "examples/gateway-identity/envoy.yaml"
 CLIENT_TLS = Path(__file__).resolve().parents[1] / "examples/client-principal/downstream-tls.yaml"
 JWT_FILTER = Path(__file__).resolve().parents[1] / "examples/jwt-claims/jwt-authn.yaml"
+OAUTH_SCOPES = Path(__file__).resolve().parents[1] / "examples/oauth-scopes/virtual-host.yaml"
 ORDERS_HOST = "orders.example.test"
 READER_URI = "spiffe://example.test/workload/orders-reader"
 ORDER = "/tenants/acme/orders/1"
@@ -657,7 +658,7 @@ def create_jwt_key(directory):
     return key
 
 
-def sign_jwt(key, claims, corrupt_signature):
+def sign_jwt(key, claims, corrupt_signature=False):
     header = {"alg": "RS256", "kid": "orders"}
     segments = [base64url(json.dumps(obj, separators=(",", ":")).encode()) for obj in (header, claims)]
     signed = ".".join(segments)
@@ -668,10 +669,7 @@ def sign_jwt(key, claims, corrupt_signature):
     return signed + "." + base64url(signature)
 
 
-def verify_jwt(args, tmp, upstream, envoy):
-    directory = tmp / "jwt"
-    directory.mkdir(mode=0o700)
-    key = create_jwt_key(directory)
+def jwt_gateway_config():
     config = yaml.safe_load(CONFIG.read_text())
     manager = http_manager(config)
     jwt = yaml.safe_load(JWT_FILTER.read_text())
@@ -681,10 +679,29 @@ def verify_jwt(args, tmp, upstream, envoy):
     authz["metadata_context_namespaces"] = [jwt["name"]]
     log_format = manager["access_log"][0]["typed_config"]["log_format"]
     log_format["text_format_source"]["inline_string"] = "jwt %REQ(X-Verification-Case)% %RESPONSE_CODE_DETAILS%\n"
+    return config, jwt, authz
+
+
+def run_jwt_gateway(config, directory, envoy, log):
     config_path = directory / "gateway.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+    return running(envoy + [str(config_path)], log, 19000, cwd=directory)
+
+
+def record_envoy_denials(logs, cases, denials):
+    observed = {}
+    for log in logs:
+        for index, details in re.findall(r"^jwt (\d+) (\S+)$", log.read_text(), re.MULTILINE):
+            observed[int(index)] = details
+    for index, expected in denials.items():
+        if observed.get(index, "").split("{", 1)[0] != expected:
+            raise AssertionError(f"{cases[index]['case']}: unexpected Envoy response details {observed.get(index)}")
+        cases[index]["envoy_response_detail"] = observed[index]
+
+
+def verify_jwt(args, directory, upstream, envoy, key, valid):
     now = int(time.time())
-    valid = {"iss": "https://issuer.example.test", "aud": "orders-api", "exp": now + 600,
-             "sub": "alice", "tenant": "acme"}
+    config, jwt, authz = jwt_gateway_config()
     forged = {"sub": "alice", "tenant": "acme", "x-jwt-sub": "alice", "x-jwt-tenant": "acme",
               "x-authenticated-user": "forged"}
     other_order = "/tenants/other/orders/2"
@@ -703,13 +720,10 @@ def verify_jwt(args, tmp, upstream, envoy):
         if status != 200:
             denials[index] = "jwt_authn_access_denied" if jwt_denial else "ext_authz_denied"
 
-    @contextmanager
     def gateway(label):
         log = directory / (label + ".log")
         logs.append(log)
-        config_path.write_text(yaml.safe_dump(config))
-        with running(envoy + [str(config_path)], log, 19000, cwd=directory):
-            yield
+        return run_jwt_gateway(config, directory, envoy, log)
 
     with running([str(args.server), "jwt"], directory / "authz.log", 19001):
         with gateway("claims"):
@@ -742,14 +756,77 @@ def verify_jwt(args, tmp, upstream, envoy):
             check("SDK consumes JWT retained by authentication filter", 200, headers=forged, user="alice")
 
     # Distinguish a filter's audience rejection from the policy's HTTP 403.
-    observed = {}
-    for log in logs:
-        for index, details in re.findall(r"^jwt (\d+) (\S+)$", log.read_text(), re.MULTILINE):
-            observed[int(index)] = details
-    for index, expected in denials.items():
-        if observed.get(index, "").split("{", 1)[0] != expected:
-            raise AssertionError(f"{cases[index]['case']}: unexpected Envoy response details {observed.get(index)}")
-        cases[index]["envoy_response_detail"] = observed[index]
+    record_envoy_denials(logs, cases, denials)
+    return cases
+
+
+def verify_oauth_scopes(args, directory, upstream, envoy, key, valid):
+    config, _, _ = jwt_gateway_config()
+    hosts = http_manager(config)["route_config"]["virtual_hosts"]
+    scoped_host = yaml.safe_load(OAUTH_SCOPES.read_text())
+    host_index = next(i for i, host in enumerate(hosts) if ORDERS_HOST in host["domains"])
+    hosts[host_index] = scoped_host
+    cases = []
+    denials = {}
+    logs = []
+
+    def token(**claims):
+        return sign_jwt(key, {**valid, **claims})
+
+    def check(name, status, bearer, *, path=ORDER, host=ORDERS_HOST, extra=None, user=None):
+        index = len(cases)
+        headers = {"Host": host, "Authorization": "Bearer " + bearer, "x-authenticated-user": "forged",
+                   "X-Verification-Case": str(index), **(extra or {})}
+        cases.append(verify_request(upstream, name, status, headers=headers, path=path, user=user,
+                                    upstream_authorization=False if status == 200 else None))
+        if status != 200:
+            denials[index] = "ext_authz_error" if status == 503 else "ext_authz_denied"
+
+    def gateway(label):
+        log = directory / ("scopes-" + label + ".log")
+        logs.append(log)
+        return run_jwt_gateway(config, directory, envoy, log)
+
+    reader = token(scope="orders:read")
+    auditor = token(scope="orders:audit orders:read")
+    audit = ORDER + "/audit"
+    forged = {"scope": "orders:read orders:audit", "x-jwt-scope": "orders:read orders:audit",
+              "x-required-scopes": "orders:read", "required-scopes": "orders:read"}
+    with running([str(args.server), "scopes"], directory / "scopes-authz.log", 19001):
+        with gateway("orders"):
+            check("read scope grants order access", 200, reader, user="alice")
+            check("all audit scopes grant access in any order", 200, auditor, path=audit, user="alice")
+            check("second scoped tenant reads its own order", 200,
+                  token(scope="orders:read", sub="bob", tenant="other"),
+                  path="/tenants/other/orders/2", user="bob")
+            check("audit requires its audit scope", 403, reader, path=audit)
+            check("audit also requires its read scope", 403, token(scope="orders:audit"), path=audit)
+            check("forged scope and route headers cannot widen access", 403, reader, path=audit, extra=forged)
+            for name, grant in [
+                ("similar scope token", "orders:reader"), ("different scope case", "orders:Read"),
+                ("empty scope", ""), ("doubled scope separator", "orders:read  orders:audit"),
+                ("array-valued scope", ["orders:read"]),
+            ]:
+                check(name + " is denied", 403, token(scope=grant))
+            check("scope must be present in the verified token", 403, token(), extra=forged)
+            check("scopes cannot authorize a different tenant", 403, auditor, path="/tenants/other/orders/1")
+            check("scopes cannot authorize an unknown subject", 403, token(scope="orders:read", sub="unknown"))
+            check("missing route scope configuration fails closed", 503, auditor,
+                  host="unconfigured.example.test", extra=forged)
+            check("configured audit route still serves after denials", 200, auditor, path=audit, user="alice")
+
+        route_contexts = [route["typed_per_filter_config"]["envoy.filters.http.ext_authz"]
+                          ["check_settings"]["context_extensions"] for route in scoped_host["routes"]]
+        read_requirement = next(c for c in route_contexts if c["required_scopes"] == "orders:read")
+        read_requirement["required_scopes"] = "orders:read  orders:audit"
+        with gateway("invalid-config"):
+            check("malformed route scope configuration fails closed", 503, auditor)
+
+        read_requirement["required_scopes"] = "orders:read orders:audit"
+        with gateway("tightened-config"):
+            check("same read token denied after route scopes tighten", 403, reader)
+            check("valid token serves after route scope repair", 200, auditor, user="alice")
+    record_envoy_denials(logs, cases, denials)
     return cases
 
 
@@ -861,7 +938,13 @@ def verify(args, tmp, upstream):
     cases.extend(verify_mtls(args, tmp, upstream, envoy, directory))
     cases.extend(verify_gateway_identity(args, tmp, upstream, envoy, directory))
     cases.extend(verify_source_principal(args, tmp, upstream, envoy, directory))
-    cases.extend(verify_jwt(args, tmp, upstream, envoy))
+    jwt_directory = tmp / "jwt"
+    jwt_directory.mkdir(mode=0o700)
+    key = create_jwt_key(jwt_directory)
+    valid = {"iss": "https://issuer.example.test", "aud": "orders-api", "exp": int(time.time()) + 600,
+             "sub": "alice", "tenant": "acme"}
+    cases.extend(verify_jwt(args, jwt_directory, upstream, envoy, key, valid))
+    cases.extend(verify_oauth_scopes(args, jwt_directory, upstream, envoy, key, valid))
     if args.samples:
         config = yaml.safe_load(CONFIG.read_text())
         manager = http_manager(config)
@@ -933,6 +1016,7 @@ def main():
         "gateway_identity_config_sha256": hashlib.sha256(IDENTITY_CONFIG.read_bytes()).hexdigest(),
         "client_principal_tls_config_sha256": hashlib.sha256(CLIENT_TLS.read_bytes()).hexdigest(),
         "jwt_authn_config_sha256": hashlib.sha256(JWT_FILTER.read_bytes()).hexdigest(),
+        "oauth_scopes_config_sha256": hashlib.sha256(OAUTH_SCOPES.read_bytes()).hexdigest(),
         "reproduce": f"moon build --target native --release examples/server && python3 verification/run.py --samples {args.samples} --concurrency {args.concurrency}",
         "cases": cases, "benchmark": measurements,
     }

@@ -84,9 +84,18 @@ async fn main {
         allowed_headers=[],
         identity_headers~,
       ).without_upstream_authorization()
+    [_, "scopes"] =>
+      @authz.Service::with_jwt_claims(
+        scoped_order_policy,
+        payload_key="orders",
+        allowed_claims=["sub", "tenant", "scope"],
+        allowed_context_keys=["required_scopes"],
+        allowed_headers=[],
+        identity_headers~,
+      ).without_upstream_authorization()
     _ =>
       fail(
-        "Usage: server simple | bearer | tenant | async | route | principal | jwt | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
+        "Usage: server simple | bearer | tenant | async | route | principal | jwt | scopes | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
       )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)

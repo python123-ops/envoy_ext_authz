@@ -98,6 +98,101 @@ test "JWT tenant reads require a known subject, GET and a canonical order path" 
 }
 
 ///|
+test "order routes require every configured scope and accept the tenant from the verified claims" {
+  let read : @authz.PolicyAttributes = {
+    source_principal: None,
+    route_context: { "required_scopes": "orders:read" },
+  }
+  let audit = {
+    ..read,
+    route_context: { "required_scopes": "orders:read orders:audit" },
+  }
+  let order = fixture_request("/tenants/acme/orders/42", token="")
+  let audited = { ..order, path: order.path + "/audit", }
+  let alice = {
+    "sub": "alice",
+    "tenant": "acme",
+    "scope": "profile orders:audit orders:read",
+  }
+  let bob = { "sub": "bob", "tenant": "other", "scope": "orders:read" }
+  assert_identity(scoped_order_policy(order, read, alice), "alice")
+  assert_identity(scoped_order_policy(audited, audit, alice), "alice")
+  assert_identity(
+    scoped_order_policy(
+      { ..order, path: "/tenants/other/orders/1", },
+      read,
+      bob,
+    ),
+    "bob",
+  )
+  assert_denied(scoped_order_policy(order, read, bob), 403)
+  assert_denied(jwt_order_policy(audited, alice), 403)
+  for
+    scope in [
+      "orders:read", "orders:audit", "orders:reader orders:audit", "Orders:read orders:audit",
+    ] {
+    assert_denied(
+      scoped_order_policy(audited, audit, {
+        "sub": "alice",
+        "tenant": "acme",
+        "scope": scope,
+      }),
+      403,
+    )
+  }
+  for
+    path in [
+      "/tenants/Acme/orders/42", "/tenants/acme/orders/%34%32/audit", "/tenants/acme/orders/42/audit/",
+      "/tenants/acme/orders/42/audit/audit", "/tenants/acme/orders/42/audit?scope=orders:audit",
+      "/tenants/acme/orders/42//audit",
+    ] {
+    assert_denied(scoped_order_policy({ ..order, path, }, audit, alice), 403)
+  }
+  assert_denied(
+    scoped_order_policy({ ..audited, http_method: "POST", }, audit, alice),
+    403,
+  )
+}
+
+///|
+test "scope policy separates malformed grants from errors in route requirements" {
+  let attrs : @authz.PolicyAttributes = {
+    source_principal: Some("alice"),
+    route_context: Map([]),
+  }
+  let request = fixture_request("/tenants/acme/orders/1")
+  request.headers["scope"] = "orders:read"
+  request.headers["required_scopes"] = "orders:read"
+  let valid = { "sub": "alice", "tenant": "acme", "scope": "orders:read" }
+  for
+    context in [
+      Map([]),
+      { "required_scopes": "" },
+      { "required_scopes": "orders:read  orders:audit" },
+      { "required_scopes": "orders:read\torders:audit" },
+    ] {
+    let broken = { ..attrs, route_context: context, }
+    assert_true(scoped_order_policy(request, broken, valid) is Unavailable)
+    for
+      claims in [
+        { "sub": "alice", "tenant": "acme" },
+        { "sub": "alice", "tenant": "acme", "scope": "" },
+        { "sub": "alice", "tenant": "acme", "scope": "orders:read " },
+        {
+          "sub": "alice",
+          "tenant": "acme",
+          "scope": "orders:read\torders:audit",
+        },
+        { "sub": "alice", "tenant": "other", "scope": "orders:read" },
+        { "sub": "mallory", "tenant": "acme", "scope": "orders:read" },
+        { "tenant": "acme", "scope": "orders:read" },
+      ] {
+      assert_denied(scoped_order_policy(request, broken, claims), 403)
+    }
+  }
+}
+
+///|
 test "tenant relation grants only the member access" {
   let check = tenant_policy()
   assert_identity(check(fixture_request("/tenants/acme/orders/1")), "alice")

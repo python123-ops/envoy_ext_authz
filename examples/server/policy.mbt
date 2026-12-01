@@ -56,8 +56,13 @@ fn workload_policy(
 ///|
 // Match literal, canonical paths. The demo upstream serves numeric order IDs
 // and lowercase tenant slugs. Other request targets have no route here.
-fn order_tenant(path : String) -> String? {
-  match path.split("/").collect() {
+fn order_tenant(path : String, allow_audit~ : Bool = false) -> String? {
+  let order_path = if allow_audit {
+    path.strip_suffix("/audit").unwrap_or(path[:])
+  } else {
+    path[:]
+  }
+  match order_path.split("/").collect() {
     ["", "tenants", tenant, "orders", order] if !tenant.is_empty() &&
       tenant.iter().all(c => c >= 'a' && c <= 'z') &&
       !order.is_empty() &&
@@ -67,17 +72,48 @@ fn order_tenant(path : String) -> String? {
 }
 
 ///|
+fn jwt_order_user(
+  request : @authz.Request,
+  claims : Map[String, String],
+  allow_audit~ : Bool = false,
+) -> String? {
+  guard request.http_method == "GET" &&
+    order_tenant(request.path, allow_audit~) is Some(tenant) &&
+    claims.get("tenant") == Some(tenant) &&
+    claims.get("sub") is Some(user) &&
+    (user == "alice" || user == "bob") else {
+    return None
+  }
+  Some(user)
+}
+
+///|
 fn jwt_order_policy(
   request : @authz.Request,
   claims : Map[String, String],
 ) -> @authz.Decision {
-  guard request.http_method == "GET" &&
-    order_tenant(request.path) is Some(tenant) &&
-    claims.get("tenant") == Some(tenant) &&
-    claims.get("sub") is Some(user) &&
-    (user == "alice" || user == "bob") else {
+  guard jwt_order_user(request, claims) is Some(user) else { return Deny(403) }
+  Allow([("x-authenticated-user", user)])
+}
+
+///|
+fn scoped_order_policy(
+  request : @authz.Request,
+  attributes : @authz.PolicyAttributes,
+  claims : Map[String, String],
+) -> @authz.Decision {
+  guard jwt_order_user(request, claims, allow_audit=true) is Some(user) &&
+    claims.get("scope") is Some(grant) else {
     return Deny(403)
   }
+  let granted = @authz.OAuthScopes::parse(grant) catch { _ => return Deny(403) }
+  guard attributes.route_context.get("required_scopes") is Some(requirement) else {
+    return Unavailable
+  }
+  let required = @authz.OAuthScopes::parse(requirement) catch {
+    _ => return Unavailable
+  }
+  guard granted.contains_all(required) else { return Deny(403) }
   Allow([("x-authenticated-user", user)])
 }
 

@@ -36,6 +36,11 @@ pub suberror JwtConfigurationError {
 }
 
 #derive(@debug.Debug)
+pub suberror OAuthScopeError {
+  InvalidSyntax
+}
+
+#derive(@debug.Debug)
 pub suberror RouteConfigurationError {
   InvalidHeaderConfiguration(ConfigurationError)
   InvalidContextKey(String)
@@ -58,6 +63,13 @@ pub(all) enum Decision {
   Deny(Int32)
   Unavailable
 }
+
+pub struct OAuthScopes {
+  // private fields
+}
+pub fn OAuthScopes::contains(Self, String) -> Bool
+pub fn OAuthScopes::contains_all(Self, Self) -> Bool
+pub fn OAuthScopes::parse(String) -> Self raise OAuthScopeError
 
 pub(all) struct PolicyAttributes {
   source_principal : String?

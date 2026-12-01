@@ -1,0 +1,25 @@
+name: scoped_orders
+domains: ["orders.example.test"]
+routes:
+  - match:
+      safe_regex: { regex: "/tenants/[a-z]+/orders/[0-9]+" }
+      headers:
+        - name: ":method"
+          string_match: { exact: GET }
+    route: { cluster: upstream }
+    typed_per_filter_config:
+      envoy.filters.http.ext_authz:
+        "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+        check_settings:
+          context_extensions: { required_scopes: "orders:read" }
+  - match:
+      safe_regex: { regex: "/tenants/[a-z]+/orders/[0-9]+/audit" }
+      headers:
+        - name: ":method"
+          string_match: { exact: GET }
+    route: { cluster: upstream }
+    typed_per_filter_config:
+      envoy.filters.http.ext_authz:
+        "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+        check_settings:
+          context_extensions: { required_scopes: "orders:read orders:audit" }

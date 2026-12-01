@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.9` 源码还支持异步策略、路由权限、就绪探测、Bearer 凭据处理和双向 TLS。策略可以使用客户端证书身份或 Envoy 验签后的 JWT 声明来授权。使用 rc.9 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.9` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.10` 源码还支持异步策略、路由权限、就绪探测、Bearer 凭据处理和双向 TLS。策略可以使用客户端证书身份或 Envoy 验签后的 JWT 声明来授权，也可以逐项核对路由要求的 OAuth 权限。使用 rc.10 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.10` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -88,6 +88,21 @@ fn jwt_order_service(
 3. 运行 `moon run examples/server --target native -- jwt` 启动示例策略。主体为 `alice`、租户为 `acme` 的有效令牌可访问 `GET /tenants/acme/orders/1`。把路径换成其他租户会被拒绝。完整联调命令见「运行订单示例」，脚本会生成临时签名密钥、令牌和 JWKS。[订单策略](examples/server/policy.mbt)
 
 `AsyncService::with_jwt_claims` 提供相同的选择规则。字段名按顶层键精确匹配，选定的空字符串会保留。缺失字段、数字、布尔值、数组及对象不会出现在字符串映射中。没有转发该命名空间或载荷键时，策略收到空映射。若选定路径包含重复字段，或网关为同一 JWT 命名空间发送了不支持的 `typed_filter_metadata`，SDK 在执行策略前返回 `InvalidRequest`。请求头、路由上下文及客户端证书主体仍可通过各自的参数读取。
+
+### 检查路由要求的 OAuth 权限
+
+同一张令牌可以读取本租户订单，但未必能查看审计记录。示例中的详情路由要求 `orders:read`，审计路由要求同时具备 `orders:read` 和 `orders:audit`。网关通过路由上下文 `required_scopes` 指定要求，签发方通过 JWT 的字符串声明 `scope` 授予权限。示例策略先确认用户和租户，再比较这两个集合。[路由配置](examples/oauth-scopes/virtual-host.yaml) · [订单策略](examples/server/policy.mbt)
+
+```moonbit
+fn scopes_allow(granted : String, required : @authz.OAuthScopes) -> Bool {
+  let scopes = @authz.OAuthScopes::parse(granted) catch { _ => return false }
+  scopes.contains_all(required)
+}
+```
+
+部署方可在装载静态权限配置时调用 `OAuthScopes::parse`，将结果复用于多个请求。单项检查用 `contains("orders:read")`。权限名区分大小写，多个权限用一个 ASCII 空格分隔。顺序和重复项不影响结果。`orders:read.all`、`orders:Read` 和 `orders:*` 均不授予 `orders:read`。空串、多余空格或非法字符会产生 `OAuthScopeError`。[RFC 6749 §3.3](https://datatracker.ietf.org/doc/html/rfc6749#section-3.3)
+
+运行 `moon run examples/server --target native -- scopes`。沿用上一节的 JWT 过滤器及元数据转发设置，在业务网关的 `route_config.virtual_hosts` 中用随附虚拟主机替换原有的 `orders.example.test` 条目。对 `GET /tenants/acme/orders/1/audit`，持有正确租户和两项权限的用户获准；缺少任一权限返回 403。已授权租户的合法请求若携带语法有效的 scope，而路由缺少 `required_scopes` 或配置语法有误，示例报告服务故障，网关返回 503。
 
 ## 查询外部权限服务
 
@@ -250,7 +265,7 @@ moon build --target native --release examples/server
 python3 verification/run.py
 ```
 
-最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`tenant`、`async`、`route`、`readiness`、`bearer`、`mtls`、`principal`、`jwt` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19005，以及一个随机分配的回环管理端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
+最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`tenant`、`async`、`route`、`readiness`、`bearer`、`mtls`、`principal`、`jwt`、`scopes` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19005，以及一个随机分配的回环管理端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
 
 `route` 验收使用 `Host: orders.example.test`，会在调整网关配置后重复发送同一请求。`readiness` 验收则启动两个鉴权实例，检查网关识别的健康实例数，以及第一个实例停止接流、退出后订单请求能否到达上游。单独运行 `moon run examples/server --target native -- readiness` 后，在标准输入逐行输入 `ready`、`drain`、`ready` 即可切换状态，关闭输入后进程退出。可在 `readiness` 后传入第二个实例的端口。[就绪控制示例](examples/server/readiness.mbt) · [就绪探测验收结果](verification/readiness-results.json)
 
@@ -275,6 +290,8 @@ python3 verification/run.py
 rc.8 通过了 81 个场景。新增的 11 个客户端身份场景中，获准的读取请求到达上游，缺证书、不受信 CA 和缺少 URI SAN 的连接在 TLS 握手阶段被拒绝。持有效证书的其他工作负载，以及请求管理权限的只读工作负载，均收到 HTTP 403。[rc.8 联调结果](verification/source-principal-results.json)
 
 rc.9 通过了 98 个场景。新增 17 个 JWT 场景中，3 个获准请求把确认的身份送到上游，均未携带原始令牌。Envoy 的 JWT 过滤器拦截 8 个请求，MoonBit 策略另拒绝 6 个请求。报告保留了两种拒绝对应的 Envoy 日志原因。[rc.9 联调结果](verification/jwt-claims-results.json)
+
+rc.10 通过了 117 个场景。新增 19 个 OAuth 权限场景中，5 个请求获准，12 个请求因策略拒绝返回 403，2 个请求因路由权限配置缺失或有误返回 503。收紧同一路由的权限要求后，原先可用的只读令牌也被拒绝。[rc.10 联调结果](verification/oauth-scopes-results.json)
 
 ## 性能复现
 
