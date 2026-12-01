@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.11` 源码还支持异步策略、路由权限、就绪探测、Bearer 凭据处理和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户和角色，或路由要求的 OAuth 权限来授权。使用 rc.11 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.11` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.12` 源码还支持异步策略、策略热更新、路由权限、就绪探测、Bearer 凭据处理和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户和角色，或路由要求的 OAuth 权限来授权。使用 rc.12 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.12` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -271,6 +271,35 @@ common_lb_config:
 
 示例关闭了健康状态更新的合并窗口，使 Envoy 将探测结果及时传给负责选取实例的工作线程。使用默认的 1 秒合并窗口时，验收中曾出现管理接口已显示实例退出、工作线程仍向该实例发起鉴权的情况。在下一次探测和状态传播完成前，刚停止接流的 SDK 会对这些请求返回 `UNAVAILABLE`。[Envoy 集群更新配置](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/cluster/v3/cluster.proto#envoy-v3-api-field-config-cluster-v3-cluster-commonlbconfig-update-merge-window)
 
+## 在线更新授权策略
+
+在监听器运行期间，可以用一份完整的新 `Service` 替换当前策略。下例接入应用已有的配置订阅函数。`subscribe` 注册回调后返回，订阅方在读完并验证整份配置、成功构造服务后调用回调。解析或构造失败时，继续使用上一次成功安装的服务。
+
+```moonbit
+async fn serve_order_policies(
+  initial : @authz.Service,
+  subscribe : ((@authz.Service) -> Unit) -> Unit,
+) -> Unit {
+  let live = @transport.new_reloadable_server(initial)
+  subscribe(next => live.replace_service(next))
+  live.server.serve(host="127.0.0.1", port=19001)
+}
+```
+
+异步策略使用 `new_reloadable_async_server`。每个请求通过准入检查时读取一次当前服务。替换后，后续请求使用新策略和新身份头配置，正在等待权限查询的请求仍按原服务生成响应。每一版的 `identity_headers` 都应包含上游信任的全部身份头，以便 SDK 在放行时覆盖或删除这些头。需要隔离两个版本的业务数据时，让每个回调持有独立的只读快照。[传输接口](transport/pkg.generated.mbti)
+
+超时、并发名额及可选的 `readiness` 属于服务器，多次替换共用这些设置。若并发准备多份配置，订阅方应按版本顺序安装。多副本部署需要向每个实例分发更新。
+
+运行 `moon run examples/server --target native -- reload`。示例启动时拒绝所有订单读取。在该进程的标准输入中逐行输入以下内容，每行是一份完整的权限表。
+
+```text
+acme=alice,other=bob
+other=bob
+empty
+```
+
+第一行让 Alice 读取 Acme 的订单，让 Bob 读取 Other 的订单。第二行撤销 Alice 的权限，第三行撤销全部权限。服务在更新完成后输出 `applied`。重复租户、未知用户、语法错误或超过 1024 字节的配置行会收到 `rejected`，服务继续使用原表。行以 LF 或 CRLF 结束，关闭标准输入会停止示例。配置输入由本机监督进程持有。[订单示例](examples/server/reload.mbt)
+
 ## 运行订单示例
 
 ```sh
@@ -280,7 +309,7 @@ moon build --target native --release examples/server
 python3 verification/run.py
 ```
 
-最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`tenant`、`async`、`route`、`readiness`、`bearer`、`mtls`、`principal`、`jwt`、`scopes`、`roles` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19005，以及一个随机分配的回环管理端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
+最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`tenant`、`async`、`route`、`readiness`、`bearer`、`mtls`、`principal`、`jwt`、`scopes`、`roles`、`reload` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19005，以及一个随机分配的回环管理端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
 
 `route` 验收使用 `Host: orders.example.test`，会在调整网关配置后重复发送同一请求。`readiness` 验收则启动两个鉴权实例，检查网关识别的健康实例数，以及第一个实例停止接流、退出后订单请求能否到达上游。单独运行 `moon run examples/server --target native -- readiness` 后，在标准输入逐行输入 `ready`、`drain`、`ready` 即可切换状态，关闭输入后进程退出。可在 `readiness` 后传入第二个实例的端口。[就绪控制示例](examples/server/readiness.mbt) · [就绪探测验收结果](verification/readiness-results.json)
 
@@ -309,6 +338,8 @@ rc.9 通过了 98 个场景。新增 17 个 JWT 场景中，3 个获准请求把
 rc.10 通过了 117 个场景。新增 19 个 OAuth 权限场景中，5 个请求获准，12 个请求因策略拒绝返回 403，2 个请求因路由权限配置缺失或有误返回 503。收紧同一路由的权限要求后，原先可用的只读令牌也被拒绝。[rc.10 联调结果](verification/oauth-scopes-results.json)
 
 rc.11 通过了 133 个场景。新增 16 个角色授权场景中，3 个获准请求向上游传递了确认的身份，并移除了原始凭据。12 个请求因角色、主体或租户不符合要求返回 403，1 个请求因签名错误返回 401。这 13 个请求均未到达上游。[rc.11 联调结果](verification/jwt-roles-results.json)
+
+rc.12 通过了 150 个场景。新增 17 个热更新场景使用同一进程和同一网关。租户读者从 Alice 改为 Bob 后，Alice 的下一次读取返回 403，Bob 获准读取同一订单。4 次无效更新均保留了上一次生效的权限表。关闭示例后网关返回 503，上游收到的请求数没有增加。[rc.12 联调结果](verification/policy-reload-results.json)
 
 ## 性能复现
 

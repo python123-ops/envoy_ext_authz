@@ -877,6 +877,97 @@ def verify_jwt_roles(args, directory, upstream, envoy, key, valid):
     return cases
 
 
+def wait_reload_ack(process, output, expected):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        position = output.tell()
+        line = output.readline()
+        if line.endswith(b"\n"):
+            reply = line.rstrip(b"\r\n")
+            if reply in (b"applied", b"rejected"):
+                if reply != expected:
+                    raise AssertionError(f"reload: expected {expected!r}, received {reply!r}")
+                return reply.decode("ascii")
+            continue
+        # The writer can flush a partial line before its terminating newline.
+        output.seek(position)
+        if process.poll() is not None:
+            raise AssertionError("reload service exited before acknowledging the update")
+        time.sleep(0.01)
+    raise TimeoutError(f"reload service did not acknowledge {expected!r}")
+
+
+def verify_reload(args, tmp, upstream, envoy):
+    service_log = tmp / "reload-authz.log"
+    cases = []
+    acknowledgements = []
+    other = "/tenants/other/orders/2"
+    alice = {**HEADERS, "x-authenticated-user": "forged"}
+    bob = {"Authorization": "Bearer bob-demo", "x-authenticated-user": "forged"}
+
+    def check(name, status, headers, *, path=ORDER, user=None, ack=None):
+        case = verify_request(upstream, name, status, headers=headers, path=path, user=user,
+                              upstream_authorization=False if status == 200 else None)
+        if ack is not None:
+            case["snapshot_ack"] = ack
+        cases.append(case)
+
+    with ExitStack() as processes:
+        service = processes.enter_context(running([str(args.server), "reload"], service_log, 19001,
+                                                  stdin=subprocess.PIPE))
+        processes.enter_context(running(envoy + [str(CONFIG)], tmp / "reload-envoy.log", 19000))
+        output = processes.enter_context(service_log.open("rb"))
+
+        def update(data, expected):
+            service.stdin.write(data)
+            service.stdin.flush()
+            reply = wait_reload_ack(service, output, expected)
+            acknowledgements.append(reply.encode("ascii"))
+            return reply
+
+        check("reload starts without tenant grants", 403, alice)
+        check("reload requires a business credential", 401, {})
+        reply = update(b"acme=alice,other=bob\r\n", b"applied")
+        check("loaded snapshot grants first tenant", 200, alice, user="alice", ack=reply)
+        check("loaded snapshot grants second tenant", 200, bob, path=other, user="bob")
+        check("loaded snapshot separates tenants", 403, alice, path=other)
+
+        service.stdin.write(b"acme=bob")
+        service.stdin.flush()
+        check("partial snapshot leaves active grant in place", 200, alice, user="alice")
+        reply = update(b"\n", b"applied")
+        check("replacement immediately revokes previous reader", 403, alice, ack=reply)
+        check("replacement removes omitted tenant", 403, bob, path=other)
+        check("new reader receives authoritative identity", 200, bob, user="bob")
+
+        prefix, suffix = b"acme=alice,", b"=bob"
+        at_limit = prefix + b"t" * (1024 - len(prefix) - len(suffix)) + suffix
+        for reason, snapshot in [
+            ("duplicate tenant", b"acme=alice,acme=alice"),
+            ("unknown user", b"acme=alice,other=carol"),
+            ("invalid tenant spelling", b"acme=alice,Other=bob"),
+            ("oversized valid table", at_limit + b",z=alice"),
+        ]:
+            reply = update(snapshot + b"\n", b"rejected")
+            check("active snapshot survives " + reason, 200, bob, user="bob", ack=reply)
+        check("rejected snapshots never grant their first entry", 403, alice)
+
+        reply = update(b"empty\n", b"applied")
+        check("empty snapshot revokes remaining grant", 403, bob, ack=reply)
+        reply = update(at_limit + b"\r\n", b"applied")
+        check("1024-byte snapshot restores service", 200, alice, user="alice", ack=reply)
+        service.stdin.write(b"acme=bob")
+        service.stdin.close()
+        if service.wait(timeout=5) != 0:
+            raise AssertionError("reload service failed to stop on EOF")
+        check("gateway fails closed after reload service EOF", 503, alice)
+
+    actual = [line for line in service_log.read_bytes().splitlines() if line in (b"applied", b"rejected")]
+    if actual != acknowledgements:
+        raise AssertionError("reload service did not emit exactly one acknowledgement per complete line")
+    return cases
+
+
 def benchmark(count, workers, expected_identity):
     def batch(size):
         samples = []
@@ -993,6 +1084,7 @@ def verify(args, tmp, upstream):
     cases.extend(verify_jwt(args, jwt_directory, upstream, envoy, key, valid))
     cases.extend(verify_oauth_scopes(args, jwt_directory, upstream, envoy, key, valid))
     cases.extend(verify_jwt_roles(args, jwt_directory, upstream, envoy, key, valid))
+    cases.extend(verify_reload(args, tmp, upstream, envoy))
     if args.samples:
         config = yaml.safe_load(CONFIG.read_text())
         manager = http_manager(config)

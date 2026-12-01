@@ -57,12 +57,12 @@ fn admit_check(
 /// moonrpc-compatible TLS server configured for ALPN h2 at bind or serve.
 /// Call graceful_stop() from another task to drain in-flight calls.
 pub fn new_server(service : @authz.Service) -> @grpc.GrpcServer {
-  make_server(service, None)
+  make_server(() => service, None)
 }
 
 ///|
 fn make_server(
-  service : @authz.Service,
+  current_service : () -> @authz.Service,
   readiness : Readiness?,
 ) -> @grpc.GrpcServer {
   let server = configured_server(readiness)
@@ -74,6 +74,7 @@ fn make_server(
     next(requests)
   })
   server.register_unary(check_path, (ctx, request) => {
+    let service = current_service()
     service.check(request) catch {
       error => {
         fail_check(ctx, error)

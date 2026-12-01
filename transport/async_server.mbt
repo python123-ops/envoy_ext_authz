@@ -55,12 +55,12 @@ pub fn new_async_server(
   policy_timeout_ms~ : Int32 = default_policy_timeout_ms,
   max_in_flight~ : Int32 = default_max_in_flight,
 ) -> @grpc.GrpcServer raise AsyncServerConfigError {
-  make_async_server(service, None, policy_timeout_ms, max_in_flight)
+  make_async_server(() => service, None, policy_timeout_ms, max_in_flight)
 }
 
 ///|
 fn make_async_server(
-  service : @authz.AsyncService,
+  current_service : () -> @authz.AsyncService,
   readiness : Readiness?,
   policy_timeout_ms : Int32,
   max_in_flight : Int32,
@@ -87,6 +87,7 @@ fn make_async_server(
         defer {
           in_flight -= 1
         }
+        let service = current_service()
         timed_check(service, ctx, requests[0], policy_timeout_ms)
       }
       if response is Some(bytes) {

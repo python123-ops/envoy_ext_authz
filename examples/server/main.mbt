@@ -39,6 +39,10 @@ async fn main {
     )
     return
   }
+  if args is [_, "reload"] {
+    serve_reloadable_orders()
+    return
+  }
   if args is [_, "readiness", ..] {
     let port = match args {
       [_, _] => 19001
@@ -104,7 +108,7 @@ async fn main {
       ).without_upstream_authorization()
     _ =>
       fail(
-        "Usage: server simple | bearer | tenant | async | route | principal | jwt | scopes | roles | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
+        "Usage: server simple | bearer | tenant | async | route | principal | jwt | scopes | roles | reload | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
       )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)

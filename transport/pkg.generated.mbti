@@ -13,6 +13,10 @@ pub fn mutual_tls(Bytes, Bytes, Bytes) -> @tls.Server raise MutualTlsError
 
 pub fn new_async_server(@envoy_ext_authz.AsyncService, policy_timeout_ms? : Int32, max_in_flight? : Int32) -> @net.GrpcServer raise AsyncServerConfigError
 
+pub fn new_reloadable_async_server(@envoy_ext_authz.AsyncService, readiness? : Readiness, policy_timeout_ms? : Int32, max_in_flight? : Int32) -> ReloadableServer[@envoy_ext_authz.AsyncService] raise AsyncServerConfigError
+
+pub fn new_reloadable_server(@envoy_ext_authz.Service, readiness? : Readiness) -> ReloadableServer[@envoy_ext_authz.Service]
+
 pub fn new_server(@envoy_ext_authz.Service) -> @net.GrpcServer
 
 pub async fn serve(@envoy_ext_authz.Service, host? : String, port? : Int32) -> Unit
@@ -40,6 +44,12 @@ pub fn Readiness::new() -> Self
 pub fn Readiness::new_async_server(Self, @envoy_ext_authz.AsyncService, policy_timeout_ms? : Int32, max_in_flight? : Int32) -> @net.GrpcServer raise AsyncServerConfigError
 pub fn Readiness::new_server(Self, @envoy_ext_authz.Service) -> @net.GrpcServer
 pub fn Readiness::set_ready(Self, Bool) -> Unit
+
+pub struct ReloadableServer[T] {
+  server : @net.GrpcServer
+  // private fields
+}
+pub fn[T] ReloadableServer::replace_service(Self[T], T) -> Unit
 
 // Type aliases
 
