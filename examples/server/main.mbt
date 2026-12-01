@@ -76,9 +76,17 @@ async fn main {
         allowed_headers=[],
         identity_headers~,
       )
+    [_, "jwt"] =>
+      @authz.Service::with_jwt_claims(
+        (request, _, claims) => jwt_order_policy(request, claims),
+        payload_key="orders",
+        allowed_claims=["sub", "tenant"],
+        allowed_headers=[],
+        identity_headers~,
+      ).without_upstream_authorization()
     _ =>
       fail(
-        "Usage: server simple | bearer | tenant | async | route | principal | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
+        "Usage: server simple | bearer | tenant | async | route | principal | jwt | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
       )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)

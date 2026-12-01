@@ -1,6 +1,7 @@
 """Exercise the MoonBit authorization service through a real local Envoy (Linux)."""
 
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import hashlib
@@ -26,6 +27,7 @@ import yaml
 CONFIG = Path(__file__).with_name("envoy.yaml")
 IDENTITY_CONFIG = Path(__file__).resolve().parents[1] / "examples/gateway-identity/envoy.yaml"
 CLIENT_TLS = Path(__file__).resolve().parents[1] / "examples/client-principal/downstream-tls.yaml"
+JWT_FILTER = Path(__file__).resolve().parents[1] / "examples/jwt-claims/jwt-authn.yaml"
 ORDERS_HOST = "orders.example.test"
 READER_URI = "spiffe://example.test/workload/orders-reader"
 ORDER = "/tenants/acme/orders/1"
@@ -149,11 +151,12 @@ def verify_request(upstream, name, expected, *, path=ORDER, headers=HEADERS, use
     arrived = upstream.requests - before
     if status != expected or arrived != int(expected == 200):
         raise AssertionError(f"{name}: got HTTP {status}, upstream delta {arrived}, {body!r}")
-    if user is not None and json.loads(body) != [user]:
-        raise AssertionError(f"{name}: upstream identity {body!r}")
     case = {"case": name, "http": status, "upstream_requests": arrived}
-    if tls_context is not None and user is not None:
-        case["upstream_identity"] = json.loads(body)[0]
+    if user is not None:
+        identities = json.loads(body)
+        if identities != [user]:
+            raise AssertionError(f"{name}: upstream identity {body!r}")
+        case["upstream_identity"] = identities[0]
     if challenges is not None:
         actual = response.headers.get_all("WWW-Authenticate", [])
         if actual != challenges:
@@ -635,6 +638,121 @@ def verify_source_principal(args, tmp, upstream, envoy, directory):
     return cases
 
 
+def base64url(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def create_jwt_key(directory):
+    key = directory / "issuer.key"
+    subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+                    "-pkeyopt", "rsa_keygen_pubexp:65537", "-out", str(key)],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    modulus = subprocess.check_output(["openssl", "rsa", "-in", str(key), "-noout", "-modulus"],
+                                      text=True).strip()
+    if not modulus.startswith("Modulus="):
+        raise ValueError("OpenSSL did not return the RSA public modulus")
+    jwk = {"kty": "RSA", "use": "sig", "alg": "RS256", "kid": "orders",
+           "e": "AQAB", "n": base64url(bytes.fromhex(modulus.split("=", 1)[1]))}
+    (directory / "orders-jwks.json").write_text(json.dumps({"keys": [jwk]}))
+    return key
+
+
+def sign_jwt(key, claims, corrupt_signature):
+    header = {"alg": "RS256", "kid": "orders"}
+    segments = [base64url(json.dumps(obj, separators=(",", ":")).encode()) for obj in (header, claims)]
+    signed = ".".join(segments)
+    signature = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", str(key)],
+                                        input=signed.encode("ascii"))
+    if corrupt_signature:
+        signature = bytes([signature[0] ^ 1]) + signature[1:]
+    return signed + "." + base64url(signature)
+
+
+def verify_jwt(args, tmp, upstream, envoy):
+    directory = tmp / "jwt"
+    directory.mkdir(mode=0o700)
+    key = create_jwt_key(directory)
+    config = yaml.safe_load(CONFIG.read_text())
+    manager = http_manager(config)
+    jwt = yaml.safe_load(JWT_FILTER.read_text())
+    filters = manager["http_filters"]
+    authz = next(f["typed_config"] for f in filters if f["name"] == "envoy.filters.http.ext_authz")
+    filters.insert(0, jwt)
+    authz["metadata_context_namespaces"] = [jwt["name"]]
+    log_format = manager["access_log"][0]["typed_config"]["log_format"]
+    log_format["text_format_source"]["inline_string"] = "jwt %REQ(X-Verification-Case)% %RESPONSE_CODE_DETAILS%\n"
+    config_path = directory / "gateway.yaml"
+    now = int(time.time())
+    valid = {"iss": "https://issuer.example.test", "aud": "orders-api", "exp": now + 600,
+             "sub": "alice", "tenant": "acme"}
+    forged = {"sub": "alice", "tenant": "acme", "x-jwt-sub": "alice", "x-jwt-tenant": "acme",
+              "x-authenticated-user": "forged"}
+    other_order = "/tenants/other/orders/2"
+    cases = []
+    denials = {}
+    logs = []
+
+    def check(name, status, *, claims=valid, path=ORDER, headers=None,
+              user=None, jwt_denial=False, corrupt_signature=False):
+        index = len(cases)
+        fields = {**(headers or {}), "X-Verification-Case": str(index)}
+        if claims is not None:
+            fields["Authorization"] = "Bearer " + sign_jwt(key, claims, corrupt_signature)
+        cases.append(verify_request(upstream, name, status, headers=fields, path=path, user=user,
+                                    upstream_authorization=False if status == 200 else None))
+        if status != 200:
+            denials[index] = "jwt_authn_access_denied" if jwt_denial else "ext_authz_denied"
+
+    @contextmanager
+    def gateway(label):
+        log = directory / (label + ".log")
+        logs.append(log)
+        config_path.write_text(yaml.safe_dump(config))
+        with running(envoy + [str(config_path)], log, 19000, cwd=directory):
+            yield
+
+    with running([str(args.server), "jwt"], directory / "authz.log", 19001):
+        with gateway("claims"):
+            check("verified JWT supplies authoritative subject", 200, headers=forged, user="alice")
+            check("second JWT tenant reads its own order", 200, path=other_order,
+                  claims={**valid, "sub": "bob", "tenant": "other"}, user="bob")
+            check("verified JWT cannot cross tenants with forged headers", 403,
+                  path=other_order, headers={**forged, "tenant": "other", "x-jwt-tenant": "other"})
+            for claim in ("sub", "tenant"):
+                check("signed JWT missing " + claim, 403, headers=forged,
+                      claims={k: v for k, v in valid.items() if k != claim})
+            check("non-string JWT tenant is denied", 403, claims={**valid, "tenant": ["acme"]})
+            check("unrecognized JWT subject is denied", 403, claims={**valid, "sub": "unknown"})
+            check("JWT with non-string subject", 401, claims={**valid, "sub": 123}, jwt_denial=True)
+            check("JWT issuer mismatch", 401, claims={**valid, "iss": "https://other.example.test"},
+                  jwt_denial=True)
+            check("JWT audience mismatch", 403, claims={**valid, "aud": "other-api"}, jwt_denial=True)
+            check("JWT invalid signature", 401, corrupt_signature=True, jwt_denial=True)
+            check("expired JWT", 401, claims={**valid, "exp": now - 600}, jwt_denial=True)
+            check("JWT not yet valid", 401, claims={**valid, "nbf": now + 300}, jwt_denial=True)
+            check("JWT without expiry", 401, claims={k: v for k, v in valid.items() if k != "exp"},
+                  jwt_denial=True)
+            check("missing JWT with forged claims headers", 401, claims=None, headers=forged, jwt_denial=True)
+        del authz["metadata_context_namespaces"]
+        with gateway("no-metadata"):
+            check("valid JWT without forwarded metadata is denied despite headers", 403, headers=forged)
+        authz["metadata_context_namespaces"] = [jwt["name"]]
+        jwt["typed_config"]["providers"]["orders"]["forward"] = True
+        with gateway("forwarded-token"):
+            check("SDK consumes JWT retained by authentication filter", 200, headers=forged, user="alice")
+
+    # Distinguish a filter's audience rejection from the policy's HTTP 403.
+    observed = {}
+    for log in logs:
+        for index, details in re.findall(r"^jwt (\d+) (\S+)$", log.read_text(), re.MULTILINE):
+            observed[int(index)] = details
+    for index, expected in denials.items():
+        if observed.get(index, "").split("{", 1)[0] != expected:
+            raise AssertionError(f"{cases[index]['case']}: unexpected Envoy response details {observed.get(index)}")
+        cases[index]["envoy_response_detail"] = observed[index]
+    return cases
+
+
 def benchmark(count, workers, expected_identity):
     def batch(size):
         samples = []
@@ -743,6 +861,7 @@ def verify(args, tmp, upstream):
     cases.extend(verify_mtls(args, tmp, upstream, envoy, directory))
     cases.extend(verify_gateway_identity(args, tmp, upstream, envoy, directory))
     cases.extend(verify_source_principal(args, tmp, upstream, envoy, directory))
+    cases.extend(verify_jwt(args, tmp, upstream, envoy))
     if args.samples:
         config = yaml.safe_load(CONFIG.read_text())
         manager = http_manager(config)
@@ -813,6 +932,7 @@ def main():
         "config_sha256": hashlib.sha256(CONFIG.read_bytes()).hexdigest(),
         "gateway_identity_config_sha256": hashlib.sha256(IDENTITY_CONFIG.read_bytes()).hexdigest(),
         "client_principal_tls_config_sha256": hashlib.sha256(CLIENT_TLS.read_bytes()).hexdigest(),
+        "jwt_authn_config_sha256": hashlib.sha256(JWT_FILTER.read_bytes()).hexdigest(),
         "reproduce": f"moon build --target native --release examples/server && python3 verification/run.py --samples {args.samples} --concurrency {args.concurrency}",
         "cases": cases, "benchmark": measurements,
     }

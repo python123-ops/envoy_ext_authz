@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.8` 源码还支持异步策略、路由权限、就绪探测、Bearer 凭据处理和双向 TLS。策略可以按业务客户端的证书身份授权，鉴权服务也可以限制哪些网关能连接。使用 rc.8 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.8` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.9` 源码还支持异步策略、路由权限、就绪探测、Bearer 凭据处理和双向 TLS。策略可以使用客户端证书身份或 Envoy 验签后的 JWT 声明来授权。使用 rc.9 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.9` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -56,6 +56,38 @@ fn protect_orders(service : @authz.Service) -> @authz.Service raise @authz.Beare
 
 - `with_bearer_challenge("orders")` 让 `Deny(401)` 携带一条 `WWW-Authenticate: Bearer realm="orders"`。权限不足的 403 和鉴权服务故障沿用各自的响应。`realm` 接受 1–128 个可打印 ASCII 字符，SDK 会转义双引号和反斜杠。重复设置时以后一个值为准。[RFC 6750 §3](https://datatracker.ietf.org/doc/html/rfc6750#section-3)
 - `without_upstream_authorization()` 让 Envoy 在放行时移除整个 `Authorization` 请求头，适用于上游只消费 `x-authenticated-user` 等已验证身份的部署。仍需原始凭据的上游可以只启用前一项。两个方法均返回新的服务配置，`AsyncService` 提供相同的方法。[Envoy 响应字段](https://www.envoyproxy.io/docs/envoy/latest/api-v3/service/auth/v3/external_auth.proto#envoy-v3-api-field-service-auth-v3-okhttpresponse-headers-to-remove) · [Bearer 验收结果](verification/bearer-results.json)
+
+## 用已验证的 JWT 限制租户访问
+
+订单 API 可以交给 Envoy 验证 Bearer JWT，再交给 MoonBit 判断该主体能访问哪个租户。下面的策略只读取载荷中的 `sub` 和 `tenant`。调用方提供两个函数，按业务路由解析订单所属租户，并把主体映射为上游使用的账号。未识别的路径、主体或租户均返回 403。
+
+```moonbit
+fn jwt_order_service(
+  tenant_for_path : (String) -> String?,
+  account_for_subject : (String) -> String?,
+) -> @authz.Service raise @authz.JwtConfigurationError {
+  @authz.Service::with_jwt_claims(
+    (req, _, claims) => {
+      guard req.http_method == "GET" &&
+        tenant_for_path(req.path) is Some(tenant) && tenant != "" &&
+        claims.get("tenant") == Some(tenant) &&
+        claims.get("sub") is Some(subject) && subject != "" &&
+        account_for_subject(subject) is Some(account) && account != "" else { return Deny(403) }
+      Allow([("x-authenticated-user", account)])
+    },
+    payload_key="orders",
+    allowed_claims=["sub", "tenant"],
+    allowed_headers=[],
+    identity_headers=["x-authenticated-user"],
+  ).without_upstream_authorization()
+}
+```
+
+1. 在业务网关的 `http_filters` 中，将 JWT 配置片段放在 `envoy.filters.http.ext_authz` 前。把 `issuer`、`audiences` 和 `orders-jwks.json` 换成部署所用签发方、API 受众及可信公钥集。示例要求令牌携带过期时间，仅从 `Authorization: Bearer` 读取令牌。验签成功后，网关将载荷写入 `payload_in_metadata: orders` 并移除原始凭据。[JWT 过滤器配置片段](examples/jwt-claims/jwt-authn.yaml) · [Envoy JWT 过滤器字段](https://github.com/envoyproxy/envoy/blob/v1.40.2/api/envoy/extensions/filters/http/jwt_authn/v3/config.proto)
+2. 在 gRPC ext_authz 的 `typed_config` 中加入 `metadata_context_namespaces: [envoy.filters.http.jwt_authn]`。将 SDK 的 `payload_key` 与该提供方的 `payload_in_metadata` 设成同一个专用键。为其他签发方、JWT 头及验证错误使用不同的键。这个命名空间会随 Check 请求发往鉴权服务；`allowed_claims` 控制策略能读取其中哪些字段。鉴权服务的监听端应只允许可信网关连接。[Envoy 元数据转发设置](https://github.com/envoyproxy/envoy/blob/v1.40.2/api/envoy/extensions/filters/http/ext_authz/v3/ext_authz.proto#L131-L147)
+3. 运行 `moon run examples/server --target native -- jwt` 启动示例策略。主体为 `alice`、租户为 `acme` 的有效令牌可访问 `GET /tenants/acme/orders/1`。把路径换成其他租户会被拒绝。完整联调命令见「运行订单示例」，脚本会生成临时签名密钥、令牌和 JWKS。[订单策略](examples/server/policy.mbt)
+
+`AsyncService::with_jwt_claims` 提供相同的选择规则。字段名按顶层键精确匹配，选定的空字符串会保留。缺失字段、数字、布尔值、数组及对象不会出现在字符串映射中。没有转发该命名空间或载荷键时，策略收到空映射。若选定路径包含重复字段，或网关为同一 JWT 命名空间发送了不支持的 `typed_filter_metadata`，SDK 在执行策略前返回 `InvalidRequest`。请求头、路由上下文及客户端证书主体仍可通过各自的参数读取。
 
 ## 查询外部权限服务
 
@@ -218,7 +250,7 @@ moon build --target native --release examples/server
 python3 verification/run.py
 ```
 
-最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`tenant`、`async`、`route`、`readiness`、`bearer`、`mtls`、`principal` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。测试在临时目录中生成短期证书、私钥和 CRL，结束后删除。测试占用本机端口 19000–19005，以及一个随机分配的回环管理端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
+最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`tenant`、`async`、`route`、`readiness`、`bearer`、`mtls`、`principal`、`jwt` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19005，以及一个随机分配的回环管理端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
 
 `route` 验收使用 `Host: orders.example.test`，会在调整网关配置后重复发送同一请求。`readiness` 验收则启动两个鉴权实例，检查网关识别的健康实例数，以及第一个实例停止接流、退出后订单请求能否到达上游。单独运行 `moon run examples/server --target native -- readiness` 后，在标准输入逐行输入 `ready`、`drain`、`ready` 即可切换状态，关闭输入后进程退出。可在 `readiness` 后传入第二个实例的端口。[就绪控制示例](examples/server/readiness.mbt) · [就绪探测验收结果](verification/readiness-results.json)
 
@@ -233,7 +265,7 @@ python3 verification/run.py
 ## 部署与兼容性
 
 - 已验证的组合为 MoonBit `1.0.0-rc1+3c0520448`、moonrpc `0.22.3`、MoonPolicyKit `0.2.0` 和 Envoy `1.40.2` 的 HTTP ext_authz 过滤器。Native 单元测试覆盖 Windows 和 Linux，网关联调在 Linux 运行。Istio 和 Envoy Gateway 提供同协议接入点，本版本的实测对象是独立 Envoy。[Istio 对接文档](https://istio.io/latest/docs/tasks/security/authorization/authz-custom/) · [Envoy Gateway 对接文档](https://gateway.envoyproxy.io/docs/tasks/security/ext-auth/)
-- 策略读取 HTTP 方法、Envoy 提供的原始请求目标（可能含查询串）和显式选定的小写请求头。`with_context` 可读取指定的路由配置键，`with_attributes` 还读取 `source.principal`。请求体、动态元数据、网络层过滤器和路由重写不在本版接口范围内。按 URL 授权时，策略与业务服务应采用一致的路径解释规则。
+- 策略读取 HTTP 方法、Envoy 提供的原始请求目标（可能含查询串）和显式选定的小写请求头。`with_context` 可读取指定的路由配置键，`with_attributes` 还读取 `source.principal`。动态元数据支持限于 `with_jwt_claims` 选定的 JWT 字符串字段。请求体、网络层过滤器和路由重写不在本版接口范围内。按 URL 授权时，策略与业务服务应采用一致的路径解释规则。
 - 使用 `encode_raw_headers: true` 保留独立的原始头。重复的策略输入头和重复的鉴权头会被拒绝。旧版字符串映射已合并同名值，SDK 会拒绝含逗号的 Authorization 值；合法 Digest 凭据请使用原始头模式。
 - 身份输出仅接受声明过的 `x-auth-*` 或 `x-authenticated-*` 小写名称。业务上游只信任这些头，并限制直接访问上游的网络路径。随附配置拒绝带下划线的请求头，以适配会对头名作归一化的后端。
 - 默认监听使用本机明文 HTTP/2，适用于可信的本地 Envoy。跨主机时可显式启用 TLS 1.3 和客户端证书验证。64 KiB 限额作用于单条消息和 SDK 解码输入，moonrpc 对压缩输入和多条消息的缓冲不提供整条连接的内存硬上限。
@@ -241,6 +273,8 @@ python3 verification/run.py
 `verification` 下保留了各版本当时的实测结果。rc.1 的 `linux-results.json` 含 11 个场景和延迟基线，rc.2 的 `async-results.json` 含 23 个场景，rc.3 的 `route-results.json` 含 32 个场景，rc.4 的 `readiness-results.json` 含 41 个场景，rc.5 的 `bearer-results.json` 含 46 个场景，rc.6 的 `mtls-results.json` 含 55 个场景。rc.7 通过了 70 个场景，其中 15 个覆盖网关身份、吊销及服务侧入口路由。[rc.7 联调结果](verification/gateway-identity-results.json)
 
 rc.8 通过了 81 个场景。新增的 11 个客户端身份场景中，获准的读取请求到达上游，缺证书、不受信 CA 和缺少 URI SAN 的连接在 TLS 握手阶段被拒绝。持有效证书的其他工作负载，以及请求管理权限的只读工作负载，均收到 HTTP 403。[rc.8 联调结果](verification/source-principal-results.json)
+
+rc.9 通过了 98 个场景。新增 17 个 JWT 场景中，3 个获准请求把确认的身份送到上游，均未携带原始令牌。Envoy 的 JWT 过滤器拦截 8 个请求，MoonBit 策略另拒绝 6 个请求。报告保留了两种拒绝对应的 Envoy 日志原因。[rc.9 联调结果](verification/jwt-claims-results.json)
 
 ## 性能复现
 

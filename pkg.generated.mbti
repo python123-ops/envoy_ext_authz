@@ -28,6 +28,14 @@ pub suberror ConfigurationError {
 }
 
 #derive(@debug.Debug)
+pub suberror JwtConfigurationError {
+  InvalidRouteConfiguration(RouteConfigurationError)
+  InvalidPayloadKey
+  EmptyClaimSelection
+  InvalidClaimName(String)
+}
+
+#derive(@debug.Debug)
 pub suberror RouteConfigurationError {
   InvalidHeaderConfiguration(ConfigurationError)
   InvalidContextKey(String)
@@ -42,6 +50,7 @@ pub fn AsyncService::new(async (Request) -> Decision, allowed_headers~ : Array[S
 pub fn AsyncService::with_attributes(async (Request, PolicyAttributes) -> Decision, allowed_headers~ : Array[String], identity_headers~ : Array[String], allowed_context_keys? : Array[String]) -> Self raise RouteConfigurationError
 pub fn AsyncService::with_bearer_challenge(Self, String) -> Self raise BearerRealmError
 pub fn AsyncService::with_context(async (Request, Map[String, String]) -> Decision, allowed_context_keys~ : Array[String], allowed_headers~ : Array[String], identity_headers~ : Array[String]) -> Self raise RouteConfigurationError
+pub fn AsyncService::with_jwt_claims(async (Request, PolicyAttributes, Map[String, String]) -> Decision, payload_key~ : String, allowed_claims~ : Array[String], allowed_headers~ : Array[String], identity_headers~ : Array[String], allowed_context_keys? : Array[String]) -> Self raise JwtConfigurationError
 pub fn AsyncService::without_upstream_authorization(Self) -> Self
 
 pub(all) enum Decision {
@@ -69,6 +78,7 @@ pub fn Service::new((Request) -> Decision, allowed_headers~ : Array[String], ide
 pub fn Service::with_attributes((Request, PolicyAttributes) -> Decision, allowed_headers~ : Array[String], identity_headers~ : Array[String], allowed_context_keys? : Array[String]) -> Self raise RouteConfigurationError
 pub fn Service::with_bearer_challenge(Self, String) -> Self raise BearerRealmError
 pub fn Service::with_context((Request, Map[String, String]) -> Decision, allowed_context_keys~ : Array[String], allowed_headers~ : Array[String], identity_headers~ : Array[String]) -> Self raise RouteConfigurationError
+pub fn Service::with_jwt_claims((Request, PolicyAttributes, Map[String, String]) -> Decision, payload_key~ : String, allowed_claims~ : Array[String], allowed_headers~ : Array[String], identity_headers~ : Array[String], allowed_context_keys? : Array[String]) -> Self raise JwtConfigurationError
 pub fn Service::without_upstream_authorization(Self) -> Self
 
 // Type aliases

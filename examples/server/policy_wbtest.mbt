@@ -71,6 +71,33 @@ test "workload identity grants only GET on routes marked for order reads" {
 }
 
 ///|
+test "JWT tenant reads require a known subject, GET and a canonical order path" {
+  let claims = { "sub": "alice", "tenant": "acme" }
+  let request = fixture_request("/tenants/acme/orders/42", token="")
+  assert_identity(jwt_order_policy(request, claims), "alice")
+  assert_denied(
+    jwt_order_policy({ ..request, http_method: "POST", }, claims),
+    403,
+  )
+  assert_denied(
+    jwt_order_policy(
+      { ..request, path: "/tenants/acme/orders/%34%32", },
+      claims,
+    ),
+    403,
+  )
+  for
+    rejected in [
+      { "sub": "alice" },
+      { "sub": "alice", "tenant": "" },
+      { "sub": "", "tenant": "acme" },
+      { "sub": "unknown", "tenant": "acme" },
+    ] {
+    assert_denied(jwt_order_policy(request, rejected), 403)
+  }
+}
+
+///|
 test "tenant relation grants only the member access" {
   let check = tenant_policy()
   assert_identity(check(fixture_request("/tenants/acme/orders/1")), "alice")

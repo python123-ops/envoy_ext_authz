@@ -1,0 +1,17 @@
+name: envoy.filters.http.jwt_authn
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
+  providers:
+    orders:
+      issuer: https://issuer.example.test
+      audiences: [orders-api]
+      local_jwks: { filename: orders-jwks.json }
+      from_headers:
+      - name: Authorization
+        value_prefix: "Bearer "
+      require_expiration: true
+      forward: false
+      payload_in_metadata: orders
+  rules:
+  - match: { prefix: "/" }
+    requires: { provider_name: orders }

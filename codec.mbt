@@ -30,15 +30,18 @@ fn WireCursor::take(self : WireCursor, len : UInt64) -> BytesView raise {
 }
 
 ///|
-/// Known CheckRequest fields are length-delimited. Skip unknown scalar and
-/// fixed-width fields without allocating their values.
-fn WireCursor::field(self : WireCursor) -> (Int32, BytesView?) raise {
+fn WireCursor::tag(self : WireCursor) -> (Int32, Int32) raise {
   let tag = self.varint()
   guard tag >= 8UL && tag <= 0xffffffffUL else {
     raise CodecError("invalid protobuf field number")
   }
-  let number = (tag >> 3).to_int()
-  let payload = match (tag & 7UL).to_int() {
+  ((tag >> 3).to_int(), (tag & 7UL).to_int())
+}
+
+///|
+/// Skip unknown scalar and fixed-width fields without allocating their values.
+fn WireCursor::payload(self : WireCursor, wire : Int32) -> BytesView? raise {
+  match wire {
     0 => {
       ignore(self.varint())
       None
@@ -54,7 +57,12 @@ fn WireCursor::field(self : WireCursor) -> (Int32, BytesView?) raise {
     }
     _ => raise CodecError("invalid protobuf wire type")
   }
-  (number, payload)
+}
+
+///|
+fn WireCursor::field(self : WireCursor) -> (Int32, BytesView?) raise {
+  let (number, wire) = self.tag()
+  (number, self.payload(wire))
 }
 
 ///|

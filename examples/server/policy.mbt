@@ -67,6 +67,21 @@ fn order_tenant(path : String) -> String? {
 }
 
 ///|
+fn jwt_order_policy(
+  request : @authz.Request,
+  claims : Map[String, String],
+) -> @authz.Decision {
+  guard request.http_method == "GET" &&
+    order_tenant(request.path) is Some(tenant) &&
+    claims.get("tenant") == Some(tenant) &&
+    claims.get("sub") is Some(user) &&
+    (user == "alice" || user == "bob") else {
+    return Deny(403)
+  }
+  Allow([("x-authenticated-user", user)])
+}
+
+///|
 fn tenant_policy() -> (@authz.Request) -> @authz.Decision {
   let engine = @policy.PolicyEngine::new()
   ignore(

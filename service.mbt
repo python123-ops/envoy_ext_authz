@@ -49,6 +49,15 @@ pub suberror RouteConfigurationError {
 
 ///|
 #derive(Debug)
+pub suberror JwtConfigurationError {
+  InvalidRouteConfiguration(RouteConfigurationError)
+  InvalidPayloadKey
+  EmptyClaimSelection
+  InvalidClaimName(String)
+}
+
+///|
+#derive(Debug)
 pub suberror BearerRealmError {
   InvalidLength
   InvalidCharacter
@@ -56,15 +65,33 @@ pub suberror BearerRealmError {
 
 ///|
 pub struct Service {
-  priv policy : (Request, PolicyAttributes) -> Decision
+  priv policy : Policy[
+    (Request, PolicyAttributes) -> Decision,
+    (Request, PolicyAttributes, Map[String, String]) -> Decision,
+  ]
   priv config : ServiceConfig
 }
 
 ///|
 /// An authorization service whose policy can suspend for I/O.
 pub struct AsyncService {
-  priv policy : async (Request, PolicyAttributes) -> Decision
+  priv policy : Policy[
+    async (Request, PolicyAttributes) -> Decision,
+    async (Request, PolicyAttributes, Map[String, String]) -> Decision,
+  ]
   priv config : ServiceConfig
+}
+
+///|
+priv enum Policy[Basic, Jwt] {
+  Standard(Basic)
+  WithJwt(JwtSelection, Jwt)
+}
+
+///|
+priv struct JwtSelection {
+  payload_key : String
+  allowed_claims : Map[String, Bool]
 }
 
 ///|
@@ -166,6 +193,44 @@ fn ServiceConfig::request(
 }
 
 ///|
+fn jwt_configuration(
+  payload_key : String,
+  allowed_claims : Array[String],
+  allowed_headers : Array[String],
+  identity_headers : Array[String],
+  allowed_context_keys : Array[String],
+) -> (ServiceConfig, JwtSelection) raise JwtConfigurationError {
+  guard !payload_key.is_empty() else { raise InvalidPayloadKey }
+  guard !allowed_claims.is_empty() else { raise EmptyClaimSelection }
+  let names : Map[String, Bool] = Map([])
+  for name in allowed_claims {
+    guard !name.is_empty() && !names.contains(name) else {
+      raise InvalidClaimName(name)
+    }
+    names[name] = true
+  }
+  let config = ServiceConfig::with_context(
+    allowed_headers,
+    identity_headers,
+    allowed_context_keys,
+    read_source_principal=true,
+  ) catch {
+    error => raise InvalidRouteConfiguration(error)
+  }
+  (config, { payload_key, allowed_claims: names, })
+}
+
+///|
+fn JwtSelection::decode(
+  self : JwtSelection,
+  data : Bytes,
+) -> Map[String, String] raise CheckError {
+  decode_jwt_claims(data, self.payload_key, self.allowed_claims) catch {
+    _ => raise InvalidRequest
+  }
+}
+
+///|
 fn ServiceConfig::with_bearer_challenge(
   self : ServiceConfig,
   realm : String,
@@ -210,7 +275,7 @@ pub fn Service::new(
   identity_headers~ : Array[String],
 ) -> Service raise ConfigurationError {
   {
-    policy: (req, _) => policy(req),
+    policy: Standard((req, _) => policy(req)),
     config: ServiceConfig::new(allowed_headers, identity_headers),
   }
 }
@@ -226,7 +291,9 @@ pub fn Service::with_context(
   identity_headers~ : Array[String],
 ) -> Service raise RouteConfigurationError {
   {
-    policy: (request, attributes) => policy(request, attributes.route_context),
+    policy: Standard((request, attributes) => {
+      policy(request, attributes.route_context)
+    }),
     config: ServiceConfig::with_context(
       allowed_headers, identity_headers, allowed_context_keys,
     ),
@@ -244,7 +311,7 @@ pub fn Service::with_attributes(
   allowed_context_keys~ : Array[String] = [],
 ) -> Service raise RouteConfigurationError {
   {
-    policy,
+    policy: Standard(policy),
     config: ServiceConfig::with_context(
       allowed_headers,
       identity_headers,
@@ -255,10 +322,33 @@ pub fn Service::with_attributes(
 }
 
 ///|
+/// Pass selected top-level string claims from Envoy's jwt_authn filter metadata
+/// to the policy. The payload key and claim names match exactly. Missing claims
+/// have no map entry. Configure Envoy to verify JWTs and forward this namespace.
+pub fn Service::with_jwt_claims(
+  policy : (Request, PolicyAttributes, Map[String, String]) -> Decision,
+  payload_key~ : String,
+  allowed_claims~ : Array[String],
+  allowed_headers~ : Array[String],
+  identity_headers~ : Array[String],
+  allowed_context_keys~ : Array[String] = [],
+) -> Service raise JwtConfigurationError {
+  let (config, selection) = jwt_configuration(
+    payload_key, allowed_claims, allowed_headers, identity_headers, allowed_context_keys,
+  )
+  { config, policy: WithJwt(selection, policy), }
+}
+
+///|
 /// Evaluate the serialized Envoy v3 CheckRequest.
 pub fn Service::check(self : Service, data : Bytes) -> Bytes raise CheckError {
   let (request, attributes) = self.config.request(data)
-  self.config.response((self.policy)(request, attributes))
+  let decision = match self.policy {
+    Standard(policy) => policy(request, attributes)
+    WithJwt(selection, policy) =>
+      policy(request, attributes, selection.decode(data))
+  }
+  self.config.response(decision)
 }
 
 ///|
@@ -287,7 +377,7 @@ pub fn AsyncService::new(
   identity_headers~ : Array[String],
 ) -> AsyncService raise ConfigurationError {
   {
-    policy: (req, _) => policy(req),
+    policy: Standard((req, _) => policy(req)),
     config: ServiceConfig::new(allowed_headers, identity_headers),
   }
 }
@@ -302,7 +392,9 @@ pub fn AsyncService::with_context(
   identity_headers~ : Array[String],
 ) -> AsyncService raise RouteConfigurationError {
   {
-    policy: (request, attributes) => policy(request, attributes.route_context),
+    policy: Standard((request, attributes) => {
+      policy(request, attributes.route_context)
+    }),
     config: ServiceConfig::with_context(
       allowed_headers, identity_headers, allowed_context_keys,
     ),
@@ -319,7 +411,7 @@ pub fn AsyncService::with_attributes(
   allowed_context_keys~ : Array[String] = [],
 ) -> AsyncService raise RouteConfigurationError {
   {
-    policy,
+    policy: Standard(policy),
     config: ServiceConfig::with_context(
       allowed_headers,
       identity_headers,
@@ -330,6 +422,23 @@ pub fn AsyncService::with_attributes(
 }
 
 ///|
+/// Await a policy with the selected JWT string claims. Payload and claim
+/// selection follow Service::with_jwt_claims.
+pub fn AsyncService::with_jwt_claims(
+  policy : async (Request, PolicyAttributes, Map[String, String]) -> Decision,
+  payload_key~ : String,
+  allowed_claims~ : Array[String],
+  allowed_headers~ : Array[String],
+  identity_headers~ : Array[String],
+  allowed_context_keys~ : Array[String] = [],
+) -> AsyncService raise JwtConfigurationError {
+  let (config, selection) = jwt_configuration(
+    payload_key, allowed_claims, allowed_headers, identity_headers, allowed_context_keys,
+  )
+  { config, policy: WithJwt(selection, policy), }
+}
+
+///|
 /// Await the policy in the caller's task. Backend errors become PolicyUnavailable.
 /// Structured cancellation propagates through the suspended callback.
 pub async fn AsyncService::check(
@@ -337,8 +446,17 @@ pub async fn AsyncService::check(
   data : Bytes,
 ) -> Bytes raise CheckError {
   let (request, attributes) = self.config.request(data)
-  let decision = (self.policy)(request, attributes) catch {
-    _ => raise PolicyUnavailable
+  let decision = match self.policy {
+    Standard(policy) =>
+      policy(request, attributes) catch {
+        _ => raise PolicyUnavailable
+      }
+    WithJwt(selection, policy) => {
+      let claims = selection.decode(data)
+      policy(request, attributes, claims) catch {
+        _ => raise PolicyUnavailable
+      }
+    }
   }
   self.config.response(decision)
 }
