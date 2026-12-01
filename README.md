@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.7` 源码还支持异步策略、路由权限、就绪探测、Bearer 凭据处理和双向 TLS，并附带按证书身份限制网关接入的 Envoy 配置。使用 rc.7 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.7` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.8` 源码还支持异步策略、路由权限、就绪探测、Bearer 凭据处理和双向 TLS。策略可以按业务客户端的证书身份授权，鉴权服务也可以限制哪些网关能连接。使用 rc.8 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.8` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -107,6 +107,33 @@ async fn run_route_service(
 
 示例虚拟主机 `orders.example.test` 配置 `resource=orders`、`permission=read`。`/orders/view` 继承这两项，`/orders/manage` 将 `permission` 覆盖为 `manage`。Alice 只有读取权限，Bob 同时拥有读取和管理权限。命中缺少配置的虚拟主机时，示例策略对已验证用户返回 403。鉴权服务的 gRPC 监听端应只接受可信网关的请求，因为路由上下文由该连接的调用方提供。[Envoy 配置语义](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/http/ext_authz/v3/ext_authz.proto#envoy-v3-api-field-extensions-filters-http-ext-authz-v3-checksettings-context-extensions) · [示例策略](examples/server/policy.mbt) · [路由验收结果](verification/route-results.json)
 
+## 按业务客户端证书授权
+
+当工作负载使用证书调用订单网关时，业务网关负责验证客户端证书，MoonBit 策略根据网关报告的 `source.principal` 和路由权限决定是否放行。下例只允许订单读取服务发起 GET 请求。即使凭据有效，它访问管理路由也会收到 403。
+
+```moonbit
+fn orders_workload_service() -> @authz.Service raise @authz.RouteConfigurationError {
+  @authz.Service::with_attributes(
+    (req, attrs) => {
+      guard req.http_method == "GET" &&
+        attrs.source_principal == Some("spiffe://example.test/workload/orders-reader") &&
+        attrs.route_context.get("resource") == Some("orders") &&
+        attrs.route_context.get("permission") == Some("read") else { return Deny(403) }
+      Allow([("x-authenticated-user", "orders-reader")])
+    },
+    allowed_headers=[],
+    identity_headers=["x-authenticated-user"],
+    allowed_context_keys=["resource", "permission"],
+  )
+}
+```
+
+`AsyncService::with_attributes` 支持相同的属性。`source_principal` 缺失或为空时返回 `None`。路由上下文只包含显式选择的键。Envoy 1.40.2 从直接连接它的对端证书中取第一个 URI SAN，缺少 URI 时依次取第一个 DNS SAN 和证书 Subject。这个字段只包含主体字符串。下方配置在 TLS 握手时额外要求客户端证书含指定命名空间的 URI SAN。无需设置 `include_peer_certificate`，SDK 也不会从客户端的 HTTP 头推导主体。[Envoy 1.40.2 主体提取实现](https://github.com/envoyproxy/envoy/blob/v1.40.2/source/extensions/filters/common/ext_authz/check_request_utils.cc#L62-L92)
+
+在订单网关的 `orders_gateway` 监听器中，将 TLS 配置片段作为 `filter_chains[0].transport_socket` 的值。准备与 `orders.example.test` 匹配的服务端证书链 `orders-gateway-chain.pem`、私钥 `orders-gateway-key.pem` 和签发客户端证书的 `workload-ca.pem`，从存放这三个文件的目录启动 Envoy。在 SDK 端运行 `moon run examples/server --target native -- principal`。获准的客户端向虚拟主机 `orders.example.test` 发起 `GET /orders/view` 时，网关将 `x-authenticated-user: orders-reader` 写入上游请求。完整联调脚本会临时生成这些凭据并启动测试上游。[订单网关](verification/envoy.yaml) · [客户端 TLS 配置片段](examples/client-principal/downstream-tls.yaml) · [可运行策略](examples/server/policy.mbt)
+
+该属性由发送 Check 请求的网关填写。请将 SDK 监听端限制为可信网关可达，跨主机连接可使用下节的双向 TLS。若还有一层代理在业务网关之前终止客户端 TLS，业务网关看到的主体属于与它直接建立 TLS 连接的对端。[Envoy v3 属性定义](https://github.com/envoyproxy/envoy/blob/v1.40.2/api/envoy/service/auth/v3/attribute_context.proto)
+
 ## 验证网关与鉴权服务的连接
 
 Envoy 和鉴权服务跨主机部署时，可以在 gRPC 连接上使用双向 TLS。`mutual_tls` 接收三个 PEM 字节串，依次是鉴权服务证书链（叶证书在前）、匹配的未加密私钥和用于验证网关客户端证书的 CA 集合。它使用 TLS 1.3 和 HTTP/2，每条新连接均要求客户端出示证书。同步、异步和带就绪探测的服务器都可在首次 `serve` 时传入此配置。如果先调用 `bind`，要在 `bind` 时传入 `tls`，后续 `serve()` 会复用已绑定的监听器。
@@ -191,7 +218,7 @@ moon build --target native --release examples/server
 python3 verification/run.py
 ```
 
-最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`tenant`、`async`、`route`、`readiness`、`bearer`、`mtls` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。测试在临时目录中生成短期证书、私钥和 CRL，结束后删除。测试占用本机端口 19000–19005，以及一个随机分配的回环管理端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
+最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`tenant`、`async`、`route`、`readiness`、`bearer`、`mtls`、`principal` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。测试在临时目录中生成短期证书、私钥和 CRL，结束后删除。测试占用本机端口 19000–19005，以及一个随机分配的回环管理端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
 
 `route` 验收使用 `Host: orders.example.test`，会在调整网关配置后重复发送同一请求。`readiness` 验收则启动两个鉴权实例，检查网关识别的健康实例数，以及第一个实例停止接流、退出后订单请求能否到达上游。单独运行 `moon run examples/server --target native -- readiness` 后，在标准输入逐行输入 `ready`、`drain`、`ready` 即可切换状态，关闭输入后进程退出。可在 `readiness` 后传入第二个实例的端口。[就绪控制示例](examples/server/readiness.mbt) · [就绪探测验收结果](verification/readiness-results.json)
 
@@ -206,12 +233,14 @@ python3 verification/run.py
 ## 部署与兼容性
 
 - 已验证的组合为 MoonBit `1.0.0-rc1+3c0520448`、moonrpc `0.22.3`、MoonPolicyKit `0.2.0` 和 Envoy `1.40.2` 的 HTTP ext_authz 过滤器。Native 单元测试覆盖 Windows 和 Linux，网关联调在 Linux 运行。Istio 和 Envoy Gateway 提供同协议接入点，本版本的实测对象是独立 Envoy。[Istio 对接文档](https://istio.io/latest/docs/tasks/security/authorization/authz-custom/) · [Envoy Gateway 对接文档](https://gateway.envoyproxy.io/docs/tasks/security/ext-auth/)
-- 策略读取 HTTP 方法、Envoy 提供的原始请求目标（可能含查询串）、显式选定的小写请求头，以及通过 `with_context` 声明的路由配置键。请求体、动态元数据、网络层过滤器和路由重写不在本版接口范围内。按 URL 授权时，策略与业务服务应采用一致的路径解释规则。
+- 策略读取 HTTP 方法、Envoy 提供的原始请求目标（可能含查询串）和显式选定的小写请求头。`with_context` 可读取指定的路由配置键，`with_attributes` 还读取 `source.principal`。请求体、动态元数据、网络层过滤器和路由重写不在本版接口范围内。按 URL 授权时，策略与业务服务应采用一致的路径解释规则。
 - 使用 `encode_raw_headers: true` 保留独立的原始头。重复的策略输入头和重复的鉴权头会被拒绝。旧版字符串映射已合并同名值，SDK 会拒绝含逗号的 Authorization 值；合法 Digest 凭据请使用原始头模式。
 - 身份输出仅接受声明过的 `x-auth-*` 或 `x-authenticated-*` 小写名称。业务上游只信任这些头，并限制直接访问上游的网络路径。随附配置拒绝带下划线的请求头，以适配会对头名作归一化的后端。
 - 默认监听使用本机明文 HTTP/2，适用于可信的本地 Envoy。跨主机时可显式启用 TLS 1.3 和客户端证书验证。64 KiB 限额作用于单条消息和 SDK 解码输入，moonrpc 对压缩输入和多条消息的缓冲不提供整条连接的内存硬上限。
 
 `verification` 下保留了各版本当时的实测结果。rc.1 的 `linux-results.json` 含 11 个场景和延迟基线，rc.2 的 `async-results.json` 含 23 个场景，rc.3 的 `route-results.json` 含 32 个场景，rc.4 的 `readiness-results.json` 含 41 个场景，rc.5 的 `bearer-results.json` 含 46 个场景，rc.6 的 `mtls-results.json` 含 55 个场景。rc.7 通过了 70 个场景，其中 15 个覆盖网关身份、吊销及服务侧入口路由。[rc.7 联调结果](verification/gateway-identity-results.json)
+
+rc.8 通过了 81 个场景。新增的 11 个客户端身份场景中，获准的读取请求到达上游，缺证书、不受信 CA 和缺少 URI SAN 的连接在 TLS 握手阶段被拒绝。持有效证书的其他工作负载，以及请求管理权限的只读工作负载，均收到 HTTP 403。[rc.8 联调结果](verification/source-principal-results.json)
 
 ## 性能复现
 

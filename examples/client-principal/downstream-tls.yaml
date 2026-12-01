@@ -1,0 +1,17 @@
+name: envoy.transport_sockets.tls
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+  require_client_certificate: true
+  common_tls_context:
+    tls_params:
+      tls_minimum_protocol_version: TLSv1_3
+      tls_maximum_protocol_version: TLSv1_3
+    alpn_protocols: [h2, http/1.1]
+    tls_certificates:
+    - certificate_chain: { filename: orders-gateway-chain.pem }
+      private_key: { filename: orders-gateway-key.pem }
+    validation_context:
+      trusted_ca: { filename: workload-ca.pem }
+      match_typed_subject_alt_names:
+      - san_type: URI
+        matcher: { prefix: "spiffe://example.test/workload/" }

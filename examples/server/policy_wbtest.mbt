@@ -45,6 +45,32 @@ test "simple policy restricts the fixture credential to one route" {
 }
 
 ///|
+test "workload identity grants only GET on routes marked for order reads" {
+  let reader : @authz.PolicyAttributes = {
+    source_principal: Some("spiffe://example.test/workload/orders-reader"),
+    route_context: { "resource": "orders", "permission": "read" },
+  }
+  let request = fixture_request("/orders/view", token="")
+  assert_identity(workload_policy(request, reader), "orders-reader")
+  assert_denied(
+    workload_policy({ ..request, http_method: "POST", }, reader),
+    403,
+  )
+  for
+    route in [
+      Map([]),
+      { "resource": "orders" },
+      { "resource": "invoices", "permission": "read" },
+      { "resource": "orders", "permission": "manage" },
+    ] {
+    assert_denied(
+      workload_policy(request, { ..reader, route_context: route, }),
+      403,
+    )
+  }
+}
+
+///|
 test "tenant relation grants only the member access" {
   let check = tenant_policy()
   assert_identity(check(fixture_request("/tenants/acme/orders/1")), "alice")

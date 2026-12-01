@@ -1,4 +1,16 @@
 ///|
+fn decode_request_context(
+  data : Bytes,
+  allowed_headers : Array[String],
+  allowed_context_keys : Array[String],
+) -> (Request, Map[String, String]) raise {
+  let (request, context, _) = decode_request_attributes(
+    data, allowed_headers, allowed_context_keys, false,
+  )
+  (request, context)
+}
+
+///|
 fn decode_request(
   data : Bytes,
   allowed_headers : Array[String],
@@ -32,6 +44,89 @@ fn rejected_wire(data : Bytes) -> Bool {
     _ => return true
   }
   false
+}
+
+///|
+test "only the opted-in Envoy source peer supplies the reported principal" {
+  // Independent xds-protos 1.86.0 CheckRequest.SerializeToString(deterministic=True).
+  let fixture = b"\n|\n-\x1a\x12\n\tprincipal\x12\x05label\"\x17spiffe://Example/Orders\x12\r\"\x0bdestination\"(\x12&\x12\x03GET\x1a\x1c\n\x12x-source-principal\x12\x06header\"\x01/R\x12\n\tprincipal\x12\x05route"
+  for selected in [false, true] {
+    let (req, ctx, principal) = decode_request_attributes(
+      fixture,
+      ["x-source-principal"],
+      ["principal"],
+      selected,
+    )
+    assert_eq(req.http_method, "GET")
+    assert_eq(req.path, "/")
+    assert_eq(req.headers.get("x-source-principal"), Some("header"))
+    assert_eq(ctx.get("principal"), Some("route"))
+    assert_eq(
+      principal,
+      if selected {
+        Some("spiffe://Example/Orders")
+      } else {
+        None
+      },
+    )
+  }
+}
+
+///|
+test "an absent or empty source principal has no fallback" {
+  let http = fixture_http()
+  http.map_string_string(3, "x-forwarded-client-cert", "header")
+  let destination = @proto.PbWriter::new()
+  destination.message_(2, b"\x22\x03dst")
+  destination.map_string_string(10, "principal", "route")
+  for
+    source in [
+      b"", b"\x0a\x00", b"\x0a\x02\x22\x00",
+      // Other Peer fields are opaque, even when their values are not UTF-8.
+       b"\x0a\x06\x12\x01\xff\x2a\x01\xff",
+    ] {
+    let input = wrapped_http(
+      http.to_bytes(),
+      extra_attributes=source + destination.to_bytes(),
+    )
+    let (_, _, principal) = decode_request_attributes(
+      input,
+      ["x-forwarded-client-cert"],
+      ["principal"],
+      true,
+    )
+    assert_eq(principal, None)
+  }
+}
+
+///|
+test "ambiguous or malformed peer input fails closed only when selected" {
+  for
+    source in [
+      b"\x0a\x00\x0a\x00", // Duplicate source peers, including an empty first peer.
+       b"\x0a\x04\x22\x00\x22\x00", // Duplicate principal even when both are empty.
+       b"\x0a\x06\x22\x01a\x22\x01b", b"\x0a\x03\x22\x01\xff", // Non-UTF-8 principal.
+       b"\x0a\x02\x22\x03", // Truncated principal within a complete source envelope.
+       b"\x0a\x02\x20\x01", // Invalid principal wire type.
+       b"\x08\x01", // Invalid source wire type.
+    ] {
+    let input = wrapped_http(fixture_http().to_bytes(), extra_attributes=source)
+    let bad = try {
+      ignore(decode_request_attributes(input, [], [], true))
+      false
+    } catch {
+      _ => true
+    }
+    assert_true(bad)
+    let (request, _, principal) = decode_request_attributes(
+      input,
+      [],
+      [],
+      false,
+    )
+    assert_eq(request.path, "/")
+    assert_eq(principal, None)
+  }
 }
 
 ///|

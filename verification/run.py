@@ -14,6 +14,7 @@ import platform
 import re
 import signal
 import socket
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -24,6 +25,9 @@ import yaml
 
 CONFIG = Path(__file__).with_name("envoy.yaml")
 IDENTITY_CONFIG = Path(__file__).resolve().parents[1] / "examples/gateway-identity/envoy.yaml"
+CLIENT_TLS = Path(__file__).resolve().parents[1] / "examples/client-principal/downstream-tls.yaml"
+ORDERS_HOST = "orders.example.test"
+READER_URI = "spiffe://example.test/workload/orders-reader"
 ORDER = "/tenants/acme/orders/1"
 HEADERS = {"Authorization": "Bearer alice-demo"}
 
@@ -125,19 +129,22 @@ def call(conn, path=ORDER, headers=HEADERS):
     return response, response.read()
 
 
-def call_gateway(path=ORDER, headers=HEADERS):
+def call_gateway(path=ORDER, headers=HEADERS, *, tls_context=None):
     conn = http.client.HTTPConnection("127.0.0.1", 19000, timeout=3)
     try:
+        if tls_context is not None:
+            conn.connect()
+            conn.sock = tls_context.wrap_socket(conn.sock, server_hostname=ORDERS_HOST)
         return call(conn, path, headers)
     finally:
         conn.close()
 
 
 def verify_request(upstream, name, expected, *, path=ORDER, headers=HEADERS, user=None,
-                   challenges=None, upstream_authorization=None):
+                   challenges=None, upstream_authorization=None, tls_context=None):
     before = upstream.requests
     before_authorization = upstream.requests_with_authorization
-    response, body = call_gateway(path, headers)
+    response, body = call_gateway(path, headers, tls_context=tls_context)
     status = response.status
     arrived = upstream.requests - before
     if status != expected or arrived != int(expected == 200):
@@ -145,6 +152,8 @@ def verify_request(upstream, name, expected, *, path=ORDER, headers=HEADERS, use
     if user is not None and json.loads(body) != [user]:
         raise AssertionError(f"{name}: upstream identity {body!r}")
     case = {"case": name, "http": status, "upstream_requests": arrived}
+    if tls_context is not None and user is not None:
+        case["upstream_identity"] = json.loads(body)[0]
     if challenges is not None:
         actual = response.headers.get_all("WWW-Authenticate", [])
         if actual != challenges:
@@ -356,7 +365,7 @@ def issue_test_certificates(directory):
             raise RuntimeError(f"OpenSSL {arguments[0]} failed to generate mTLS fixtures")
 
     key_flags = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-sha256"]
-    for ca in ("server-ca", "gateway-ca", "foreign"):
+    for ca in ("server-ca", "gateway-ca", "foreign", "workload-ca"):
         openssl("req", "-x509", *key_flags, "-days", "1", "-subj", "/CN=" + ca,
                 "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
                 "-addext", "keyUsage=critical,keyCertSign,cRLSign",
@@ -372,6 +381,13 @@ def issue_test_certificates(directory):
         ("gateway-orders-revoked", "gateway-ca", "clientAuth", orders_sans),
         ("gateway-orders-renewed", "gateway-ca", "clientAuth", orders_sans),
         ("gateway-orders-reader", "gateway-ca", "clientAuth", orders_sans + "-reader"),
+        ("orders-gateway", "server-ca", "serverAuth", "DNS:" + ORDERS_HOST),
+        ("orders-reader", "workload-ca", "clientAuth", "URI:" + READER_URI),
+        ("other-workload", "workload-ca", "clientAuth", "URI:" + READER_URI + "-other"),
+        ("two-uri-workload", "workload-ca", "clientAuth",
+         "URI:" + READER_URI + "-other,URI:" + READER_URI),
+        ("foreign-reader", "foreign", "clientAuth", "URI:" + READER_URI),
+        ("dns-workload", "workload-ca", "clientAuth", "DNS:workload.example.test"),
     ], start=1):
         common_name = "gateway" if usage == "clientAuth" else name
         openssl("req", "-new", *key_flags, "-subj", "/CN=" + common_name,
@@ -465,9 +481,6 @@ def verify_gateway_identity(args, tmp, upstream, envoy, directory):
     # Use the deployed sample verbatim, including its paths relative to cwd.
     (directory / "authz-chain.pem").symlink_to("server.pem")
     (directory / "authz-key.pem").symlink_to("server.key")
-    sidecar = envoy.copy()
-    if os.sep in sidecar[0]:
-        sidecar[0] = str(Path(sidecar[0]).resolve())
     cases = []
     approved_uri = "spiffe://example.test/gateway/orders"
     forged_headers = {**HEADERS, "X-Forwarded-Client-Cert": "URI=" + approved_uri,
@@ -478,7 +491,7 @@ def verify_gateway_identity(args, tmp, upstream, envoy, directory):
                                                 stdin=subprocess.PIPE))
         authz.stdin.write(b"ready\n")
         authz.stdin.flush()
-        proxy = processes.enter_context(running(sidecar + [str(IDENTITY_CONFIG)],
+        proxy = processes.enter_context(running(envoy + [str(IDENTITY_CONFIG)],
                                                tmp / "identity-sidecar.log", 19005, cwd=directory))
         for name, client, expected in [
             ("allowed gateway URI", "gateway-orders", 200),
@@ -549,6 +562,79 @@ def verify_identity_routes(directory):
     return cases
 
 
+def workload_tls(directory, client):
+    context = ssl.create_default_context(cafile=str(directory / "server-ca.pem"))
+    context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_3
+    context.set_alpn_protocols(["http/1.1"])
+    if client:
+        context.load_cert_chain(directory / (client + ".pem"), directory / (client + ".key"))
+    return context
+
+
+def verify_source_principal(args, tmp, upstream, envoy, directory):
+    (directory / "orders-gateway-chain.pem").symlink_to("orders-gateway.pem")
+    (directory / "orders-gateway-key.pem").symlink_to("orders-gateway.key")
+    config = yaml.safe_load(CONFIG.read_text())
+    chain = config["static_resources"]["listeners"][0]["filter_chains"][0]
+    chain["transport_socket"] = yaml.safe_load(CLIENT_TLS.read_text())
+    config_path = directory / "orders-gateway.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+    view = "/orders/view"
+    host = {"Host": ORDERS_HOST}
+    forged = {**host, "X-Forwarded-Client-Cert": "URI=" + READER_URI,
+              "X-Source-Principal": READER_URI, "x-authenticated-user": "orders-reader"}
+    reader = workload_tls(directory, "orders-reader")
+    other = workload_tls(directory, "other-workload")
+    cases = []
+    with running([str(args.server), "principal"], tmp / "principal-authz.log", 19001):
+        with running(envoy + [str(config_path)], tmp / "principal-envoy.log", 19000, cwd=directory):
+            cases.extend([
+                verify_request(upstream, "certified workload reads orders", 200,
+                               path=view, headers=host, user="orders-reader", tls_context=reader),
+                verify_request(upstream, "reader cannot manage orders", 403,
+                               path="/orders/manage", headers=host, tls_context=reader),
+                verify_request(upstream, "reader denied without trusted route context", 403,
+                               path=view, headers={"Host": "other.example.test"}, tls_context=reader),
+                verify_request(upstream, "similar trusted workload URI denied", 403,
+                               path=view, headers=host, tls_context=other),
+                verify_request(upstream, "only the first workload URI is the source principal", 403,
+                               path=view, headers=host, tls_context=workload_tls(directory, "two-uri-workload")),
+                verify_request(upstream, "HTTP identity headers cannot grant workload permission", 403,
+                               path=view, headers=forged, tls_context=other),
+            ])
+            for name, client, alerts in [
+                ("workload certificate required", None, {"TLSV13_ALERT_CERTIFICATE_REQUIRED"}),
+                ("untrusted workload issuer", "foreign-reader", {"TLSV1_ALERT_UNKNOWN_CA"}),
+                ("trusted workload missing URI SAN", "dns-workload",
+                 {"SSLV3_ALERT_CERTIFICATE_UNKNOWN", "SSLV3_ALERT_BAD_CERTIFICATE"}),
+            ]:
+                before = upstream.requests
+                tls = workload_tls(directory, client)
+                try:
+                    # TLS 1.3 may deliver the peer's certificate alert just after
+                    # wrap_socket returns. Read it before writing any HTTP data.
+                    with socket.create_connection(("127.0.0.1", 19000), timeout=3) as sock:
+                        with tls.wrap_socket(sock, server_hostname=ORDERS_HOST) as secured:
+                            secured.recv(1)
+                except ssl.SSLError as error:
+                    if error.reason not in alerts:
+                        raise AssertionError(f"{name}: unexpected TLS error {error.reason}") from error
+                    alert = error.reason
+                else:
+                    raise AssertionError(f"{name}: expected peer TLS certificate alert")
+                arrived = upstream.requests - before
+                if arrived:
+                    raise AssertionError(f"{name}: rejected handshake reached the upstream")
+                cases.append({"case": name, "tls_alert": alert, "upstream_requests": arrived})
+            cases.append(verify_request(upstream, "certified reader after failed handshakes", 200,
+                                        path=view, headers={**host, "x-authenticated-user": "forged"},
+                                        user="orders-reader", tls_context=reader))
+        with running(envoy + [str(CONFIG)], tmp / "principal-plaintext.log", 19000):
+            cases.append(verify_request(upstream, "plaintext identity headers cannot supply a principal",
+                                        403, path=view, headers=forged))
+    return cases
+
+
 def benchmark(count, workers, expected_identity):
     def batch(size):
         samples = []
@@ -591,6 +677,8 @@ def benchmark(count, workers, expected_identity):
 
 def verify(args, tmp, upstream):
     envoy = [args.envoy, "--disable-hot-restart", "--concurrency", "2", "-l", "warn", "-c"]
+    if os.sep in envoy[0]:
+        envoy[0] = str(Path(envoy[0]).resolve())
     cases = []
     measurements = {}
     for mode in ("simple", "tenant", "async", "route", "bearer"):
@@ -654,6 +742,7 @@ def verify(args, tmp, upstream):
     issue_test_certificates(directory)
     cases.extend(verify_mtls(args, tmp, upstream, envoy, directory))
     cases.extend(verify_gateway_identity(args, tmp, upstream, envoy, directory))
+    cases.extend(verify_source_principal(args, tmp, upstream, envoy, directory))
     if args.samples:
         config = yaml.safe_load(CONFIG.read_text())
         manager = http_manager(config)
@@ -723,6 +812,7 @@ def main():
         "server_sha256": hashlib.sha256(args.server.read_bytes()).hexdigest(),
         "config_sha256": hashlib.sha256(CONFIG.read_bytes()).hexdigest(),
         "gateway_identity_config_sha256": hashlib.sha256(IDENTITY_CONFIG.read_bytes()).hexdigest(),
+        "client_principal_tls_config_sha256": hashlib.sha256(CLIENT_TLS.read_bytes()).hexdigest(),
         "reproduce": f"moon build --target native --release examples/server && python3 verification/run.py --samples {args.samples} --concurrency {args.concurrency}",
         "cases": cases, "benchmark": measurements,
     }

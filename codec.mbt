@@ -72,7 +72,7 @@ fn single_payload(old : BytesView?, next : BytesView?) -> BytesView raise {
 }
 
 ///|
-fn nested_message(data : BytesView, number : Int32) -> BytesView raise {
+fn optional_field(data : BytesView, number : Int32) -> BytesView? raise {
   let reader : WireCursor = { data, pos: 0, }
   let mut out : BytesView? = None
   while reader.pos < data.length() {
@@ -81,7 +81,14 @@ fn nested_message(data : BytesView, number : Int32) -> BytesView raise {
       out = Some(single_payload(out, bytes))
     }
   }
-  guard out is Some(value) else { raise CodecError("missing HTTP context") }
+  out
+}
+
+///|
+fn nested_message(data : BytesView, number : Int32) -> BytesView raise {
+  guard optional_field(data, number) is Some(value) else {
+    raise CodecError("missing HTTP context")
+  }
   value
 }
 
@@ -202,18 +209,22 @@ fn read_context_entry(
 }
 
 ///|
-fn decode_request_context(
+fn decode_request_attributes(
   data : Bytes,
   allowed_headers : Array[String],
   allowed_context_keys : Array[String],
-) -> (Request, Map[String, String]) raise {
+  read_source_principal : Bool,
+) -> (Request, Map[String, String], String?) raise {
   let attributes = nested_message(data[:], 1)
   let context : Map[String, String] = Map([])
   let fields : WireCursor = { data: attributes, pos: 0, }
   let mut request : BytesView? = None
+  let mut source : BytesView? = None
   while fields.pos < attributes.length() {
     let (field, payload) = fields.field()
     match field {
+      1 if read_source_principal =>
+        source = Some(single_payload(source, payload))
       4 => request = Some(single_payload(request, payload))
       10 if !allowed_context_keys.is_empty() =>
         read_context_entry(
@@ -282,7 +293,14 @@ fn decode_request_context(
     path.iter().all(fn(c) { c > ' ' && c.to_int() != 127 }) else {
     raise CodecError("invalid HTTP method or request target")
   }
-  ({ http_method, path, headers, }, context)
+  let principal = if source is Some(peer) &&
+    optional_field(peer, 4) is Some(value) &&
+    !value.is_empty() {
+    Some(@utf8.decode(value))
+  } else {
+    None
+  }
+  ({ http_method, path, headers, }, context, principal)
 }
 
 ///|

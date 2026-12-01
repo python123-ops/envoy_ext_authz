@@ -8,6 +8,15 @@ pub(all) struct Request {
 }
 
 ///|
+/// Attributes reported by the Envoy that sent the CheckRequest.
+/// `source_principal` is the downstream identity from AttributeContext.source.
+/// `route_context` contains the route context keys selected by the service.
+pub(all) struct PolicyAttributes {
+  source_principal : String?
+  route_context : Map[String, String]
+}
+
+///|
 /// Allow supplies authoritative identity headers. Deny accepts 401 or 403.
 /// Unavailable signals an operational failure to the gateway.
 pub(all) enum Decision {
@@ -47,14 +56,14 @@ pub suberror BearerRealmError {
 
 ///|
 pub struct Service {
-  priv policy : (Request, Map[String, String]) -> Decision
+  priv policy : (Request, PolicyAttributes) -> Decision
   priv config : ServiceConfig
 }
 
 ///|
 /// An authorization service whose policy can suspend for I/O.
 pub struct AsyncService {
-  priv policy : async (Request, Map[String, String]) -> Decision
+  priv policy : async (Request, PolicyAttributes) -> Decision
   priv config : ServiceConfig
 }
 
@@ -63,6 +72,7 @@ priv struct ServiceConfig {
   allowed_headers : Array[String]
   identity_headers : Array[String]
   allowed_context_keys : Array[String]
+  read_source_principal : Bool
   bearer_challenge : String?
   remove_authorization : Bool
 }
@@ -108,6 +118,7 @@ fn ServiceConfig::new(
     allowed_headers: allowed_headers.copy(),
     identity_headers: identity_headers.copy(),
     allowed_context_keys: [],
+    read_source_principal: false,
     bearer_challenge: None,
     remove_authorization: false,
   }
@@ -118,6 +129,7 @@ fn ServiceConfig::with_context(
   allowed_headers : Array[String],
   identity_headers : Array[String],
   allowed_context_keys : Array[String],
+  read_source_principal~ : Bool = false,
 ) -> ServiceConfig raise RouteConfigurationError {
   let config = ServiceConfig::new(allowed_headers, identity_headers) catch {
     error => raise InvalidHeaderConfiguration(error)
@@ -129,18 +141,28 @@ fn ServiceConfig::with_context(
     }
     context_keys[key] = true
   }
-  { ..config, allowed_context_keys: allowed_context_keys.copy(), }
+  {
+    ..config,
+    allowed_context_keys: allowed_context_keys.copy(),
+    read_source_principal,
+  }
 }
 
 ///|
 fn ServiceConfig::request(
   self : ServiceConfig,
   data : Bytes,
-) -> (Request, Map[String, String]) raise CheckError {
+) -> (Request, PolicyAttributes) raise CheckError {
   guard data.length() <= 65536 else { raise RequestTooLarge }
-  decode_request_context(data, self.allowed_headers, self.allowed_context_keys) catch {
+  let (request, route_context, source_principal) = decode_request_attributes(
+    data,
+    self.allowed_headers,
+    self.allowed_context_keys,
+    self.read_source_principal,
+  ) catch {
     _ => raise InvalidRequest
   }
+  (request, { source_principal, route_context, })
 }
 
 ///|
@@ -204,7 +226,7 @@ pub fn Service::with_context(
   identity_headers~ : Array[String],
 ) -> Service raise RouteConfigurationError {
   {
-    policy,
+    policy: (request, attributes) => policy(request, attributes.route_context),
     config: ServiceConfig::with_context(
       allowed_headers, identity_headers, allowed_context_keys,
     ),
@@ -212,10 +234,31 @@ pub fn Service::with_context(
 }
 
 ///|
+/// Pass Envoy's downstream source principal and selected route context to the
+/// policy. An absent principal is None. Route keys match exactly and default
+/// to an empty selection. Incoming HTTP headers remain on the Request.
+pub fn Service::with_attributes(
+  policy : (Request, PolicyAttributes) -> Decision,
+  allowed_headers~ : Array[String],
+  identity_headers~ : Array[String],
+  allowed_context_keys~ : Array[String] = [],
+) -> Service raise RouteConfigurationError {
+  {
+    policy,
+    config: ServiceConfig::with_context(
+      allowed_headers,
+      identity_headers,
+      allowed_context_keys,
+      read_source_principal=true,
+    ),
+  }
+}
+
+///|
 /// Evaluate the serialized Envoy v3 CheckRequest.
 pub fn Service::check(self : Service, data : Bytes) -> Bytes raise CheckError {
-  let (request, context) = self.config.request(data)
-  self.config.response((self.policy)(request, context))
+  let (request, attributes) = self.config.request(data)
+  self.config.response((self.policy)(request, attributes))
 }
 
 ///|
@@ -259,9 +302,29 @@ pub fn AsyncService::with_context(
   identity_headers~ : Array[String],
 ) -> AsyncService raise RouteConfigurationError {
   {
-    policy,
+    policy: (request, attributes) => policy(request, attributes.route_context),
     config: ServiceConfig::with_context(
       allowed_headers, identity_headers, allowed_context_keys,
+    ),
+  }
+}
+
+///|
+/// Await a policy with the downstream source principal and selected route
+/// context. Attribute selection follows Service::with_attributes.
+pub fn AsyncService::with_attributes(
+  policy : async (Request, PolicyAttributes) -> Decision,
+  allowed_headers~ : Array[String],
+  identity_headers~ : Array[String],
+  allowed_context_keys~ : Array[String] = [],
+) -> AsyncService raise RouteConfigurationError {
+  {
+    policy,
+    config: ServiceConfig::with_context(
+      allowed_headers,
+      identity_headers,
+      allowed_context_keys,
+      read_source_principal=true,
     ),
   }
 }
@@ -273,8 +336,8 @@ pub async fn AsyncService::check(
   self : AsyncService,
   data : Bytes,
 ) -> Bytes raise CheckError {
-  let (request, context) = self.config.request(data)
-  let decision = (self.policy)(request, context) catch {
+  let (request, attributes) = self.config.request(data)
+  let decision = (self.policy)(request, attributes) catch {
     _ => raise PolicyUnavailable
   }
   self.config.response(decision)

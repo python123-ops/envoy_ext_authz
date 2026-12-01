@@ -39,6 +39,21 @@ fn route_policy(
 }
 
 ///|
+fn workload_policy(
+  request : @authz.Request,
+  attributes : @authz.PolicyAttributes,
+) -> @authz.Decision {
+  guard request.http_method == "GET" &&
+    attributes.route_context.get("resource") == Some("orders") &&
+    attributes.route_context.get("permission") == Some("read") &&
+    attributes.source_principal ==
+    Some("spiffe://example.test/workload/orders-reader") else {
+    return Deny(403)
+  }
+  Allow([("x-authenticated-user", "orders-reader")])
+}
+
+///|
 // Match literal, canonical paths. The demo upstream serves numeric order IDs
 // and lowercase tenant slugs. Other request targets have no route here.
 fn order_tenant(path : String) -> String? {

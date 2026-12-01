@@ -69,9 +69,16 @@ async fn main {
         allowed_headers~,
         identity_headers~,
       )
+    [_, "principal"] =>
+      @authz.Service::with_attributes(
+        workload_policy,
+        allowed_context_keys=["resource", "permission"],
+        allowed_headers=[],
+        identity_headers~,
+      )
     _ =>
       fail(
-        "Usage: server simple | bearer | tenant | async | route | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
+        "Usage: server simple | bearer | tenant | async | route | principal | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
       )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)
