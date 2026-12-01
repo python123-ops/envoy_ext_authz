@@ -10,7 +10,25 @@ fn demo_user(request : @authz.Request) -> String? {
 
 ///|
 fn simple_policy(request : @authz.Request) -> @authz.Decision {
-  guard demo_user(request) is Some(user) else { return Deny(401) }
+  read_demo_order(request, demo_user(request))
+}
+
+///|
+fn api_key_policy(request : @authz.Request) -> @authz.Decision {
+  let user = match request.headers.get("x-api-key") {
+    Some("alice-demo") => Some("alice")
+    Some("bob-demo") => Some("bob")
+    _ => None
+  }
+  read_demo_order(request, user)
+}
+
+///|
+fn read_demo_order(
+  request : @authz.Request,
+  verified_user : String?,
+) -> @authz.Decision {
+  guard verified_user is Some(user) else { return Deny(401) }
   if user == "alice" &&
     request.http_method == "GET" &&
     request.path == "/tenants/acme/orders/1" {

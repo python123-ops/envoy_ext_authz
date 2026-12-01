@@ -101,6 +101,14 @@ async fn main {
       @authz.Service::new(simple_policy, allowed_headers~, identity_headers~)
       .with_bearer_challenge("orders")
       .without_upstream_authorization()
+    [_, "credentials"] =>
+      @authz.Service::new(
+        api_key_policy,
+        allowed_headers=["x-api-key"],
+        identity_headers~,
+      ).without_upstream_credentials([
+        "authorization", "cookie", "x-api-key", "x-orders-token",
+      ])
     [_, "tenant"] =>
       @authz.Service::new(tenant_policy(), allowed_headers~, identity_headers~)
     [_, "route"] =>
@@ -145,7 +153,7 @@ async fn main {
       ).without_upstream_authorization()
     _ =>
       fail(
-        "Usage: server simple | bearer | tenant | async | route | principal | jwt | scopes | roles | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
+        "Usage: server simple | bearer | credentials | tenant | async | route | principal | jwt | scopes | roles | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
       )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)

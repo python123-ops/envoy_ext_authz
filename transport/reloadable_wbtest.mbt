@@ -81,23 +81,25 @@ async test "async reload preserves admitted snapshots, shared capacity and readi
     },
     allowed_headers=["authorization"],
     identity_headers=["x-auth-old"],
-  )
+  ).without_upstream_credentials(["x-legacy-token"])
   let next = @authz.AsyncService::new(
-    req => {
-      new_calls += 1
-      if req.path == "/s" {
-        new_entered.release()
-        new_release.acquire()
-      }
-      if req.headers.is_empty() {
-        Allow([("x-auth-new", "new")])
-      } else {
-        Unavailable
-      }
-    },
-    allowed_headers=[],
-    identity_headers=["x-auth-new"],
-  ).without_upstream_authorization()
+      req => {
+        new_calls += 1
+        if req.path == "/s" {
+          new_entered.release()
+          new_release.acquire()
+        }
+        if req.headers.is_empty() {
+          Allow([("x-auth-new", "new")])
+        } else {
+          Unavailable
+        }
+      },
+      allowed_headers=[],
+      identity_headers=["x-auth-new"],
+    )
+    .without_upstream_authorization()
+    .without_upstream_credentials(["x-api-key"])
   let ready = Readiness::new()
   ready.set_ready(true)
   let handle = new_reloadable_async_server(
@@ -106,9 +108,9 @@ async test "async reload preserves admitted snapshots, shared capacity and readi
     policy_timeout_ms=20000,
     max_in_flight=2,
   )
-  // xds-protos 1.86.0 CheckResponse. Only the new service removes authorization.
-  let old_response = b"\x0a\x00\x1a\x17\x12\x15\x0a\x11\x0a\x0ax-auth-old\x12\x03old\x18\x02"
-  let new_response = b"\x0a\x00\x1a&\x12\x15\x0a\x11\x0a\x0ax-auth-new\x12\x03new\x18\x02*\x0dauthorization"
+  // An admitted check keeps the identity and credential rules of its policy.
+  let old_response = b"\x0a\x00\x1a\x27\x12\x15\x0a\x11\x0a\x0ax-auth-old\x12\x03old\x18\x02*\x0ex-legacy-token"
+  let new_response = b"\x0a\x00\x1a\x31\x12\x15\x0a\x11\x0a\x0ax-auth-new\x12\x03new\x18\x02*\x0dauthorization*\x09x-api-key"
   with_async_channel(handle.server, (channel, _) => {
     @async.with_task_group(group => {
       let fast = reload_request_prefix + b"f"

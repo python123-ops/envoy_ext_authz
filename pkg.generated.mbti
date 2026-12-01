@@ -28,6 +28,13 @@ pub suberror ConfigurationError {
 }
 
 #derive(@debug.Debug)
+pub suberror CredentialHeaderError {
+  InvalidHeaderName
+  IdentityHeaderConflict
+  TooManyCustomHeaders
+}
+
+#derive(@debug.Debug)
 pub suberror JwtConfigurationError {
   InvalidRouteConfiguration(RouteConfigurationError)
   InvalidPayloadKey
@@ -59,6 +66,7 @@ pub fn AsyncService::with_jwt_claims(async (Request, PolicyAttributes, Map[Strin
 pub fn AsyncService::with_jwt_fields(async (Request, PolicyAttributes, JwtFields) -> Decision, payload_key~ : String, string_claims~ : Array[String], string_list_claims~ : Array[String], allowed_headers~ : Array[String], identity_headers~ : Array[String], allowed_context_keys? : Array[String]) -> Self raise JwtConfigurationError
 pub fn AsyncService::with_metrics(Self, CheckMetrics) -> Self
 pub fn AsyncService::without_upstream_authorization(Self) -> Self
+pub fn AsyncService::without_upstream_credentials(Self, Array[String]) -> Self raise CredentialHeaderError
 
 pub struct CheckMetrics {
   // private fields
@@ -121,6 +129,7 @@ pub fn Service::with_jwt_claims((Request, PolicyAttributes, Map[String, String])
 pub fn Service::with_jwt_fields((Request, PolicyAttributes, JwtFields) -> Decision, payload_key~ : String, string_claims~ : Array[String], string_list_claims~ : Array[String], allowed_headers~ : Array[String], identity_headers~ : Array[String], allowed_context_keys? : Array[String]) -> Self raise JwtConfigurationError
 pub fn Service::with_metrics(Self, CheckMetrics) -> Self
 pub fn Service::without_upstream_authorization(Self) -> Self
+pub fn Service::without_upstream_credentials(Self, Array[String]) -> Self raise CredentialHeaderError
 
 // Type aliases
 

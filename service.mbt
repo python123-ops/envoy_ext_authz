@@ -102,7 +102,7 @@ priv struct ServiceConfig {
   allowed_context_keys : Array[String]
   read_source_principal : Bool
   bearer_challenge : String?
-  remove_authorization : Bool
+  credential_headers : Array[String]
   metrics : CheckMetrics?
 }
 
@@ -149,7 +149,7 @@ fn ServiceConfig::new(
     allowed_context_keys: [],
     read_source_principal: false,
     bearer_challenge: None,
-    remove_authorization: false,
+    credential_headers: no_credential_headers,
     metrics: None,
   }
 }
@@ -279,7 +279,7 @@ fn ServiceConfig::response(
     decision,
     self.identity_headers,
     bearer_challenge?=self.bearer_challenge,
-    remove_authorization=self.remove_authorization,
+    credential_headers=self.credential_headers,
   ) catch {
     _ => raise InvalidDecision
   }
@@ -470,7 +470,7 @@ pub fn Service::with_bearer_challenge(
 /// Return a service that tells Envoy to remove Authorization before forwarding
 /// an allowed request upstream. The policy can still read allowlisted headers.
 pub fn Service::without_upstream_authorization(self : Service) -> Service {
-  { ..self, config: { ..self.config, remove_authorization: true, }, }
+  { ..self, config: self.config.without_upstream_authorization(), }
 }
 
 ///|
@@ -633,5 +633,5 @@ pub fn AsyncService::with_bearer_challenge(
 pub fn AsyncService::without_upstream_authorization(
   self : AsyncService,
 ) -> AsyncService {
-  { ..self, config: { ..self.config, remove_authorization: true, }, }
+  { ..self, config: self.config.without_upstream_authorization(), }
 }

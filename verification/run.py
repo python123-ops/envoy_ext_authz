@@ -54,6 +54,21 @@ class Upstream(BaseHTTPRequestHandler):
         pass
 
 
+@contextmanager
+def business_upstream(port, handler):
+    with ThreadingHTTPServer(("127.0.0.1", port), handler) as upstream:
+        upstream.requests = 0
+        upstream.requests_with_authorization = 0
+        upstream.lock = threading.Lock()
+        thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield upstream
+        finally:
+            upstream.shutdown()
+            thread.join()
+
+
 class DirectoryHandler(BaseHTTPRequestHandler):
     """Local permission directory used by the async policy example."""
 
@@ -1237,6 +1252,63 @@ def verify_metrics(args, tmp, upstream, envoy):
     return cases
 
 
+def verify_credentials(args, tmp, envoy):
+    credential_headers = ("authorization", "cookie", "x-api-key", "x-orders-token")
+    marker = "public-order-reference-16"
+    headers = {**HEADERS, "Cookie": "fixture_session=demo; fixture_theme=sample",
+               "X-Api-Key": "alice-demo", "X-Orders-Token": "fixture-token",
+               "x-authenticated-user": "forged", "X-Order-Reference": marker}
+    observations = []
+    cases = []
+
+    class CredentialUpstream(Upstream):
+        def do_GET(self):
+            counts = {name: len(self.headers.get_all(name, [])) for name in credential_headers}
+            observations.append((counts, self.headers.get_all("x-order-reference", [])))
+            super().do_GET()
+
+    with business_upstream(0, CredentialUpstream) as upstream:
+        config = yaml.safe_load(CONFIG.read_text())
+        cluster = next(c for c in config["static_resources"]["clusters"] if c["name"] == "upstream")
+        endpoint = cluster["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]
+        endpoint["address"]["socket_address"]["port_value"] = upstream.server_port
+        config_path = tmp / "credential-headers.yaml"
+        config_path.write_text(yaml.safe_dump(config))
+
+        def allowed(name, request_headers, count, references):
+            before = len(observations)
+            case = verify_request(upstream, name, 200, headers=request_headers,
+                                  user="alice", upstream_authorization=bool(count))
+            if len(observations) != before + 1:
+                raise AssertionError(f"{name}: missing upstream header observation")
+            observed, public_references = observations[-1]
+            if observed != dict.fromkeys(credential_headers, count):
+                raise AssertionError(f"{name}: unexpected credential header counts {observed}")
+            if public_references != references:
+                raise AssertionError(f"{name}: unexpected public order reference")
+            cases.append({**case, "upstream_credential_header_counts": observed,
+                          "upstream_order_references": public_references})
+
+        for mode in ("simple", "credentials"):
+            with ExitStack() as processes:
+                processes.enter_context(running([str(args.server), mode], tmp / f"headers-{mode}.log", 19001))
+                processes.enter_context(running(envoy + [str(config_path)], tmp / f"headers-envoy-{mode}.log", 19000))
+                if mode == "simple":
+                    allowed("simple control forwards all four credential headers", headers, 1, [marker])
+                    continue
+                allowed("API key policy removes all four credentials and retains order reference", headers, 0, [marker])
+                allowed("API key alone authenticates and is consumed", {"X-Api-Key": "alice-demo"}, 0, [])
+                cases.extend([
+                    verify_request(upstream, "other credentials cannot replace a missing API key", 401,
+                                   headers={k: v for k, v in headers.items() if k != "X-Api-Key"}),
+                    verify_request(upstream, "unknown API key is rejected despite valid bearer", 401,
+                                   headers={**headers, "X-Api-Key": "unknown-demo"}),
+                    verify_request(upstream, "API key subject cannot borrow bearer permissions", 403,
+                                   headers={**headers, "X-Api-Key": "bob-demo"}),
+                ])
+    return cases
+
+
 def benchmark(count, workers, expected_identity):
     def batch(size):
         samples = []
@@ -1357,6 +1429,7 @@ def verify(args, tmp, upstream):
     cases.extend(verify_versioned_reload(args, tmp, upstream, envoy))
     cases.extend(verify_checkpoint(args, tmp, upstream, envoy))
     cases.extend(verify_metrics(args, tmp, upstream, envoy))
+    cases.extend(verify_credentials(args, tmp, envoy))
     if args.samples:
         config = yaml.safe_load(CONFIG.read_text())
         manager = http_manager(config)
@@ -1410,17 +1483,8 @@ def main():
     if args.samples < 0 or args.concurrency < 1:
         parser.error("samples must be nonnegative and concurrency positive")
     with tempfile.TemporaryDirectory(prefix="ext-authz-") as tmp:
-        with ThreadingHTTPServer(("127.0.0.1", 19002), Upstream) as upstream:
-            upstream.requests = 0
-            upstream.requests_with_authorization = 0
-            upstream.lock = threading.Lock()
-            thread = threading.Thread(target=upstream.serve_forever, daemon=True)
-            thread.start()
-            try:
-                cases, measurements = verify(args, Path(tmp), upstream)
-            finally:
-                upstream.shutdown()
-                thread.join()
+        with business_upstream(19002, Upstream) as upstream:
+            cases, measurements = verify(args, Path(tmp), upstream)
     report = {
         **build_environment(args.envoy),
         "server_sha256": hashlib.sha256(args.server.read_bytes()).hexdigest(),

@@ -327,7 +327,7 @@ fn encode_response(
   decision : Decision,
   identity_headers : Array[String],
   bearer_challenge? : String,
-  remove_authorization~ : Bool = false,
+  credential_headers~ : Array[String] = no_credential_headers,
 ) -> Bytes raise {
   let response = @proto.PbWriter::new()
   match decision {
@@ -361,8 +361,8 @@ fn encode_response(
           ok.string_(5, key)
         }
       }
-      if remove_authorization {
-        ok.string_(5, "authorization")
+      for key in credential_headers {
+        ok.string_(5, key)
       }
       response.message_(1, b"") // google.rpc.Status.OK
       response.message_(3, ok.to_bytes())
