@@ -4,10 +4,13 @@ package "python123-ops/envoy_ext_authz/transport"
 import {
   "moonbitlang/core/debug",
   "moonbitstack/moonrpc/net",
+  "moonbitstack/moontls/tls",
   "python123-ops/envoy_ext_authz",
 }
 
 // Values
+pub fn mutual_tls(Bytes, Bytes, Bytes) -> @tls.Server raise MutualTlsError
+
 pub fn new_async_server(@envoy_ext_authz.AsyncService, policy_timeout_ms? : Int32, max_in_flight? : Int32) -> @net.GrpcServer raise AsyncServerConfigError
 
 pub fn new_server(@envoy_ext_authz.Service) -> @net.GrpcServer
@@ -19,6 +22,14 @@ pub async fn serve(@envoy_ext_authz.Service, host? : String, port? : Int32) -> U
 pub(all) suberror AsyncServerConfigError {
   InvalidPolicyTimeout
   InvalidMaxInFlight
+}
+
+#derive(@debug.Debug)
+pub(all) suberror MutualTlsError {
+  InvalidServerChain
+  InvalidPrivateKey
+  InvalidClientCa
+  InvalidServerCredentials
 }
 
 // Types and methods

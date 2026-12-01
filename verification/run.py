@@ -345,6 +345,103 @@ def verify_readiness(args, tmp, upstream, envoy):
     return cases
 
 
+def issue_test_certificates(directory):
+    """Create temporary P-256 certificates for each gateway trust scenario."""
+    def openssl(*arguments):
+        result = subprocess.run(["openssl", *arguments], cwd=directory,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+        if result.returncode:
+            raise RuntimeError(f"OpenSSL {arguments[0]} failed to generate mTLS fixtures")
+
+    key_flags = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-sha256"]
+    for ca in ("server-ca", "gateway-ca", "foreign"):
+        openssl("req", "-x509", *key_flags, "-days", "1", "-subj", "/CN=" + ca,
+                "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+                "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+                "-keyout", ca + ".key", "-out", ca + ".pem")
+    for serial, (name, ca, usage, dns_name) in enumerate([
+        ("server", "server-ca", "serverAuth", "authz.example.test"),
+        ("gateway", "gateway-ca", "clientAuth", "envoy.example.test"),
+        ("server-only-gateway", "gateway-ca", "serverAuth", "envoy.example.test"),
+        ("foreign-gateway", "foreign", "clientAuth", "envoy.example.test"),
+    ], start=1):
+        openssl("req", "-new", *key_flags, "-subj", "/CN=" + name,
+                "-keyout", name + ".key", "-out", name + ".csr")
+        (directory / "leaf.ext").write_text(
+            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+            f"extendedKeyUsage={usage}\nsubjectAltName=DNS:{dns_name}\n"
+        )
+        openssl("x509", "-req", "-in", name + ".csr", "-CA", ca + ".pem",
+                "-CAkey", ca + ".key", "-set_serial", str(serial), "-days", "1",
+                "-sha256", "-extfile", "leaf.ext", "-out", name + ".pem")
+
+
+def mtls_gateway_config(directory, client, ca, dns_name):
+    config = yaml.safe_load(CONFIG.read_text())
+    cluster = next(c for c in config["static_resources"]["clusters"] if c["name"] == "authz")
+    common = {
+        "tls_params": {"tls_minimum_protocol_version": "TLSv1_3",
+                       "tls_maximum_protocol_version": "TLSv1_3",
+                       "ecdh_curves": ["P-256"]},
+        "alpn_protocols": ["h2"],
+        "validation_context": {
+            "trusted_ca": {"filename": str(directory / (ca + ".pem"))},
+            "match_typed_subject_alt_names": [{"san_type": "DNS", "matcher": {"exact": dns_name}}],
+        },
+    }
+    if client is not None:
+        common["tls_certificates"] = [{
+            "certificate_chain": {"filename": str(directory / (client + ".pem"))},
+            "private_key": {"filename": str(directory / (client + ".key"))},
+        }]
+    cluster["transport_socket"] = {
+        "name": "envoy.transport_sockets.tls",
+        "typed_config": {
+            "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext",
+            "sni": "authz.example.test",
+            "common_tls_context": common,
+        },
+    }
+    return config
+
+
+def verify_mtls(args, tmp, upstream, envoy):
+    directory = tmp / "mtls"
+    directory.mkdir(mode=0o700)
+    issue_test_certificates(directory)
+    server_name = "authz.example.test"
+    valid = ("gateway", "server-ca", server_name)
+    service = [str(args.server), "mtls", str(directory / "server.pem"),
+               str(directory / "server.key"), str(directory / "gateway-ca.pem")]
+    cases = []
+    with running(service, tmp / "mtls-server.log", 19001) as authz:
+        for index, (name, credentials, expected) in enumerate([
+            ("trusted gateway and server", valid, 200),
+            ("missing gateway certificate", (None, "server-ca", server_name), 503),
+            ("untrusted gateway certificate", ("foreign-gateway", "server-ca", server_name), 503),
+            ("gateway certificate with only serverAuth rejected",
+             ("server-only-gateway", "server-ca", server_name), 503),
+            ("gateway rejects server CA", ("gateway", "foreign", server_name), 503),
+            ("gateway rejects server SAN", ("gateway", "server-ca", "wrong.example.test"), 503),
+            ("trusted gateway after handshake failures", valid, 200),
+        ]):
+            config_path = directory / "gateway.yaml"
+            config_path.write_text(yaml.safe_dump(mtls_gateway_config(directory, *credentials)))
+            # Restart only Envoy so each case negotiates a fresh TLS connection.
+            with running(envoy + [str(config_path)], tmp / f"mtls-envoy-{index}.log", 19000):
+                cases.append(verify_request(upstream, "mTLS " + name, expected,
+                                            user="alice" if expected == 200 else None))
+                if index == 0:
+                    cases.append(verify_request(upstream, "mTLS requires business credential", 401,
+                                                headers={}))
+                    cases.append(verify_request(upstream, "mTLS enforces business permission", 403,
+                                                headers={"Authorization": "Bearer bob-demo"}))
+                if authz.poll() is not None:
+                    raise AssertionError("authorization service exited during mTLS checks")
+    return cases
+
+
 def benchmark(count, workers, expected_identity):
     def batch(size):
         samples = []
@@ -445,6 +542,7 @@ def verify(args, tmp, upstream):
                 if marker not in details:
                     raise AssertionError(f"missing Envoy log evidence: {marker}")
     cases.extend(verify_readiness(args, tmp, upstream, envoy))
+    cases.extend(verify_mtls(args, tmp, upstream, envoy))
     if args.samples:
         config = yaml.safe_load(CONFIG.read_text())
         manager = http_manager(config)
@@ -480,6 +578,7 @@ def build_environment(envoy):
         environment.append(f"{libc} {version}".strip())
     return {
         "envoy": "envoy version: " + build.group(1),
+        "openssl": subprocess.check_output(["openssl", "version"], text=True).strip(),
         "platform": ", ".join(environment), "cpu_count": os.cpu_count(), "moon": "\n".join(versions),
     }
 

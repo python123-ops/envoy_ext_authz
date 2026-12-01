@@ -1,6 +1,6 @@
 name = "python123-ops/envoy_ext_authz"
 
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 
 readme = "README.md"
 
@@ -15,6 +15,8 @@ preferred_target = "native"
 import {
   "jhshuai/moonpolicykit@0.2.0",
   "moonbitlang/async@0.22.5",
+  "moonbitstack/mooncred@0.8.1",
   "moonbitstack/moonrpc@0.22.3",
+  "moonbitstack/moontls@0.10.2",
   "moonbitstack/moonvar@0.3.1",
 }

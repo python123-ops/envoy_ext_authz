@@ -1,8 +1,32 @@
 ///|
+async fn read_tls_input(path : String, description : String) -> Bytes {
+  @fs.read_file(path).binary() catch {
+    _ => fail("Could not read " + description)
+  }
+}
+
+///|
 async fn main {
   let args = @env.args()
   let allowed_headers = ["authorization"]
   let identity_headers = ["x-authenticated-user"]
+  if args is [_, "mtls", ..] {
+    guard args is [_, _, chain, key, ca] else {
+      fail("Usage: server mtls <chain.pem> <key.pem> <client-ca.pem>")
+    }
+    let tls = @transport.mutual_tls(
+      read_tls_input(chain, "server certificate chain"),
+      read_tls_input(key, "server private key"),
+      read_tls_input(ca, "client CA bundle"),
+    )
+    let service = @authz.Service::new(
+      simple_policy,
+      allowed_headers~,
+      identity_headers~,
+    )
+    @transport.new_server(service).serve(host="127.0.0.1", port=19001, tls~)
+    return
+  }
   if args is [_, "async"] {
     let service = @authz.AsyncService::new(
       directory_policy,
@@ -47,7 +71,7 @@ async fn main {
       )
     _ =>
       fail(
-        "Usage: server simple | bearer | tenant | async | route | readiness [port]",
+        "Usage: server simple | bearer | tenant | async | route | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
       )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)

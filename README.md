@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.5` 源码还支持异步策略、路由权限、就绪探测和 Bearer 凭据处理。使用 rc.5 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.5` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.6` 源码还支持异步策略、路由权限、就绪探测、Bearer 凭据处理和网关到鉴权服务的双向 TLS。使用 rc.6 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.6` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -107,6 +107,47 @@ async fn run_route_service(
 
 示例虚拟主机 `orders.example.test` 配置 `resource=orders`、`permission=read`。`/orders/view` 继承这两项，`/orders/manage` 将 `permission` 覆盖为 `manage`。Alice 只有读取权限，Bob 同时拥有读取和管理权限。命中缺少配置的虚拟主机时，示例策略对已验证用户返回 403。鉴权服务的 gRPC 监听端应只接受可信网关的请求，因为路由上下文由该连接的调用方提供。[Envoy 配置语义](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/http/ext_authz/v3/ext_authz.proto#envoy-v3-api-field-extensions-filters-http-ext-authz-v3-checksettings-context-extensions) · [示例策略](examples/server/policy.mbt) · [路由验收结果](verification/route-results.json)
 
+## 验证网关与鉴权服务的连接
+
+Envoy 和鉴权服务跨主机部署时，可以在 gRPC 连接上使用双向 TLS。`mutual_tls` 接收三个 PEM 字节串，依次是鉴权服务证书链（叶证书在前）、匹配的未加密私钥和用于验证网关客户端证书的 CA 集合。它使用 TLS 1.3 和 HTTP/2，每条新连接均要求客户端出示证书。同步、异步和带就绪探测的服务器都可在首次 `serve` 时传入此配置。如果先调用 `bind`，要在 `bind` 时传入 `tls`，后续 `serve()` 会复用已绑定的监听器。
+
+```moonbit
+async fn run_authenticated_listener(
+  service : @authz.Service, host : String, chain : Bytes, key : Bytes, gateway_ca : Bytes,
+) -> Unit {
+  let tls = @transport.mutual_tls(chain, key, gateway_ca)
+  @transport.new_server(service).serve(host~, port=19001, tls~)
+}
+```
+
+在 Envoy 的 `authz` 集群保留 HTTP/2 配置，并加入以下 `transport_socket`。示例使用独立的服务端与客户端信任根。`authz.example.test` 需与鉴权服务证书中的 DNS SAN 一致。配置中的文件名应指向部署时提供的 PEM 文件。[Envoy 证书验证配置](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/transport_sockets/tls/v3/common.proto)
+
+```yaml
+transport_socket:
+  name: envoy.transport_sockets.tls
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+    sni: authz.example.test
+    common_tls_context:
+      alpn_protocols: [h2]
+      tls_params:
+        tls_minimum_protocol_version: TLSv1_3
+        tls_maximum_protocol_version: TLSv1_3
+        ecdh_curves: [P-256]
+      tls_certificates:
+        - certificate_chain: { filename: gateway-chain.pem }
+          private_key: { filename: gateway-key.pem }
+      validation_context:
+        trusted_ca: { filename: authz-ca.pem }
+        match_typed_subject_alt_names:
+          - san_type: DNS
+            matcher: { exact: authz.example.test }
+```
+
+鉴权服务按指定 CA 验证网关的证书链。请用专用 CA 为获准网关签发带 `clientAuth` 和 `digitalSignature` 的证书。SDK 信任该 CA 下符合客户端认证用途的证书，按单个客户端 SAN 限制身份和检查吊销状态需由部署层提供。HTTP 用户身份仍由授权策略验证。当前 moonrpc 在接受下一条连接前完成本次 TLS 握手，未完成的握手会延迟新连接。部署时可限制访问该端口的来源，并复用 HTTP/2 长连接。[mTLS 联调结果](verification/mtls-results.json)
+
+持有部署凭据时，可用 `moon run examples/server --target native -- mtls authz-chain.pem authz-key.pem gateway-ca.pem` 启动回环示例。文件分别对应服务端证书链、服务端私钥和网关客户端 CA。
+
 ## 在策略就绪后接收流量
 
 策略依赖密钥或权限快照时，可以先启动监听，让网关探测服务。为每个需要独立切换的实例创建 `@transport.Readiness::new()`，再用 `readiness.new_server(service)` 或 `readiness.new_async_server(service)` 创建服务器。初始状态是 `NOT_SERVING`。应用成功装载策略后调用 `readiness.set_ready(true)`，网关即可通过标准 gRPC 健康检查发现该实例。探测支持 `Health/Check` 与 `Health/Watch`，服务名可填写 `envoy.service.auth.v3.Authorization` 或空字符串。[gRPC 健康检查](https://grpc.io/docs/guides/health-checking/)
@@ -140,7 +181,7 @@ moon build --target native --release examples/server
 python3 verification/run.py
 ```
 
-最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`tenant`、`async`、`route`、`readiness` 和 `bearer` 六种模式。脚本需要 Python 3、PyYAML 和 Envoy 1.40.2，可用 `--envoy` 指定可执行文件。测试占用本机端口 19000–19004，以及一个随机分配的回环管理端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
+最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`tenant`、`async`、`route`、`readiness`、`bearer` 和 `mtls`。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具和 Envoy 1.40.2，可用 `--envoy` 指定可执行文件。mTLS 用例在临时目录中创建短期证书和密钥，测试结束后删除。测试占用本机端口 19000–19004，以及一个随机分配的回环管理端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
 
 `route` 验收使用 `Host: orders.example.test`，会在调整网关配置后重复发送同一请求。`readiness` 验收则启动两个鉴权实例，检查网关识别的健康实例数，以及第一个实例停止接流、退出后订单请求能否到达上游。单独运行 `moon run examples/server --target native -- readiness` 后，在标准输入逐行输入 `ready`、`drain`、`ready` 即可切换状态，关闭输入后进程退出。可在 `readiness` 后传入第二个实例的端口。[就绪控制示例](examples/server/readiness.mbt) · [就绪探测验收结果](verification/readiness-results.json)
 
@@ -158,9 +199,9 @@ python3 verification/run.py
 - 策略读取 HTTP 方法、Envoy 提供的原始请求目标（可能含查询串）、显式选定的小写请求头，以及通过 `with_context` 声明的路由配置键。请求体、动态元数据、网络层过滤器和路由重写不在本版接口范围内。按 URL 授权时，策略与业务服务应采用一致的路径解释规则。
 - 使用 `encode_raw_headers: true` 保留独立的原始头。重复的策略输入头和重复的鉴权头会被拒绝。旧版字符串映射已合并同名值，SDK 会拒绝含逗号的 Authorization 值；合法 Digest 凭据请使用原始头模式。
 - 身份输出仅接受声明过的 `x-auth-*` 或 `x-authenticated-*` 小写名称。业务上游只信任这些头，并限制直接访问上游的网络路径。随附配置拒绝带下划线的请求头，以适配会对头名作归一化的后端。
-- 默认监听使用本机明文 HTTP/2，适用于可信的本地 Envoy。跨主机部署需保护该跳的传输与访问权限。64 KiB 限额作用于单条消息和 SDK 解码输入，moonrpc 对压缩输入和多条消息的缓冲不提供整条连接的内存硬上限。
+- 默认监听使用本机明文 HTTP/2，适用于可信的本地 Envoy。跨主机时可显式启用 TLS 1.3 和客户端证书验证。64 KiB 限额作用于单条消息和 SDK 解码输入，moonrpc 对压缩输入和多条消息的缓冲不提供整条连接的内存硬上限。
 
-`verification` 下保留了各版本当时的实测结果。rc.1 的 `linux-results.json` 含 11 个场景和延迟基线，rc.2 的 `async-results.json` 含 23 个场景，rc.3 的 `route-results.json` 含 32 个场景，rc.4 的 `readiness-results.json` 含 41 个场景，rc.5 的 `bearer-results.json` 含 46 个场景。
+`verification` 下保留了各版本当时的实测结果。rc.1 的 `linux-results.json` 含 11 个场景和延迟基线，rc.2 的 `async-results.json` 含 23 个场景，rc.3 的 `route-results.json` 含 32 个场景，rc.4 的 `readiness-results.json` 含 41 个场景，rc.5 的 `bearer-results.json` 含 46 个场景，rc.6 的 `mtls-results.json` 含 55 个场景。
 
 ## 性能复现
 

@@ -3,6 +3,7 @@ supported_targets = "native"
 import {
   "jhshuai/moonpolicykit" @policy,
   "moonbitlang/async",
+  "moonbitlang/async/fs",
   "moonbitlang/async/http",
   "moonbitlang/async/io",
   "moonbitlang/async/stdio",

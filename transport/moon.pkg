@@ -4,12 +4,17 @@ import {
   "python123-ops/envoy_ext_authz" @authz,
   "moonbitlang/async",
   "moonbitlang/core/bench",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitstack/mooncred/x509",
   "moonbitstack/moonrpc/service" @health,
   "moonbitstack/moonrpc/net" @grpc,
   "moonbitstack/moonrpc/stream",
   "moonbitstack/moonrpc/wire",
+  "moonbitstack/moontls/tls",
 }
 
 import {
   "moonbitlang/async/io",
+  "moonbitlang/core/debug",
+  "moonbitlang/core/env",
 } for "wbtest"
