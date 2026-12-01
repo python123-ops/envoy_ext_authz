@@ -1,0 +1,227 @@
+///|
+async fn with_checkpoint_directory(f : async (String) -> Unit) -> Unit {
+  let dir = @fs.tmpdir(prefix="envoy-checkpoint")
+  defer @fs.rmdir(dir, recursive=true)
+  f(dir)
+}
+
+///|
+async fn checkpoint_operation_fails(f : async () -> Unit) -> Bool {
+  f() catch {
+    _ => return true
+  }
+  false
+}
+
+///|
+async test "new checkpoints require explicit initialization and a single writer" {
+  with_checkpoint_directory(dir => {
+    let first : PolicySnapshot = { revision: 0UL, payload: b"initial", }
+    let next : PolicySnapshot = {
+      revision: 18446744073709551615UL,
+      payload: b"latest",
+    }
+    assert_true(
+      checkpoint_operation_fails(() => ignore(CheckpointStore::open(dir))),
+    )
+    let store = CheckpointStore::initialize(dir, first)
+    defer store.close()
+    assert_true(
+      checkpoint_operation_fails(() => ignore(CheckpointStore::open(dir))),
+    )
+    assert_true(
+      checkpoint_operation_fails(() => {
+        ignore(CheckpointStore::initialize(dir, next))
+      }),
+    )
+    assert_true(store.save_if_newer(next) is Applied)
+    assert_true(
+      store.save_if_newer({ ..next, payload: b"alternative", })
+      is AlreadyCurrent,
+    )
+    assert_true(store.save_if_newer(first) is Stale)
+    store.close()
+    store.close()
+    assert_true(
+      checkpoint_operation_fails(() => ignore(store.save_if_newer(next))),
+    )
+    assert_true(
+      checkpoint_operation_fails(() => {
+        ignore(CheckpointStore::initialize(dir, first))
+      }),
+    )
+    let reopened = CheckpointStore::open(dir)
+    defer reopened.close()
+    assert_eq(reopened.current().revision, next.revision)
+    assert_eq(reopened.current().payload, next.payload)
+  })
+}
+
+///|
+async test "interrupted pending files never become committed snapshots" {
+  with_checkpoint_directory(dir => {
+    let old : PolicySnapshot = { revision: 5UL, payload: b"kept", }
+    let next : PolicySnapshot = { revision: 6UL, payload: b"next", }
+    let pending = dir + "/policy.pending"
+    @fs.write_file(pending, encode_checkpoint(next))
+    assert_true(
+      checkpoint_operation_fails(() => ignore(CheckpointStore::open(dir))),
+    )
+    let store = CheckpointStore::initialize(dir, old)
+    store.close()
+    @fs.write_file(pending, encode_checkpoint(next))
+    let reopened = CheckpointStore::open(dir)
+    defer reopened.close()
+    assert_eq(reopened.current().payload, old.payload)
+    assert_true(reopened.save_if_newer(next) is Applied)
+    assert_false(@fs.exists(pending))
+  })
+}
+
+///|
+async test "invalid snapshots, failed writes, and nonregular files fail closed" {
+  with_checkpoint_directory(dir => {
+    let old : PolicySnapshot = { revision: 5UL, payload: b"kept", }
+    let next : PolicySnapshot = { revision: 6UL, payload: b"next", }
+    let store = CheckpointStore::initialize(dir, old)
+    defer store.close()
+    let pending = dir + "/policy.pending"
+    let committed = dir + "/policy.snapshot"
+    @fs.mkdir(pending)
+    assert_true(
+      checkpoint_operation_fails(() => ignore(store.save_if_newer(next))),
+    )
+    assert_eq(store.current().revision, old.revision)
+    assert_eq(read_committed_checkpoint(committed).payload, old.payload)
+    assert_true(@fs.kind(pending, follow_symlink=false) is Directory)
+    @fs.rmdir(pending)
+    assert_true(
+      checkpoint_operation_fails(() => {
+        ignore(
+          store.save_if_newer({ ..next, payload: Bytes::make(65537, b'x'), }),
+        )
+      }),
+    )
+    assert_eq(read_committed_checkpoint(committed).payload, old.payload)
+    store.close()
+    for bad in [b"", b"bad", Bytes::make(checkpoint_max_file_bytes + 1, b'x')] {
+      @fs.write_file(committed, bad)
+      assert_true(
+        checkpoint_operation_fails(() => ignore(CheckpointStore::open(dir))),
+      )
+      assert_true(
+        checkpoint_operation_fails(() => {
+          ignore(CheckpointStore::initialize(dir, next))
+        }),
+      )
+    }
+    @fs.remove(committed)
+    @fs.mkdir(committed)
+    assert_true(
+      checkpoint_operation_fails(() => ignore(CheckpointStore::open(dir))),
+    )
+  })
+}
+
+///|
+async test "symbolic links in reserved checkpointer paths are untouched" {
+  if @async.platform is Windows {
+    return
+  }
+  with_checkpoint_directory(dir => {
+    let snapshot : PolicySnapshot = { revision: 1UL, payload: b"own", }
+    let outside = dir + "/untouched"
+    @fs.write_file(outside, b"preserve")
+    for name in ["policy.lock", "policy.snapshot", "policy.pending"] {
+      let path = dir + "/" + name
+      @fs.symlink(target=outside, path)
+      assert_true(
+        checkpoint_operation_fails(() => {
+          ignore(CheckpointStore::initialize(dir, snapshot))
+        }),
+      )
+      assert_true(@fs.kind(path, follow_symlink=false) is SymLink)
+      assert_eq(@fs.read_file(outside).binary(), b"preserve")
+      @fs.remove(path)
+    }
+  })
+}
+
+///|
+async test "concurrent saves and close agree with the last committed disk revision" {
+  with_checkpoint_directory(dir => {
+    let store = CheckpointStore::initialize(dir, {
+      revision: 1UL,
+      payload: b"start",
+    })
+    defer store.close()
+    @async.with_task_group(group => {
+      let newer = group.spawn(() => {
+        store.save_if_newer({ revision: 9UL, payload: b"new", })
+      })
+      let older = group.spawn(() => {
+        store.save_if_newer({ revision: 7UL, payload: b"older", })
+      })
+      assert_true(newer.wait() is Applied)
+      ignore(older.wait())
+    })
+    assert_eq(store.current().revision, 9UL)
+    let enter = @async.Semaphore(1, initial_value=0)
+    @async.with_task_group(group => {
+      let updating = group.spawn(
+        () => {
+          enter.release()
+          store.save_if_newer({ revision: 10UL, payload: b"final", })
+        },
+        allow_failure=true,
+      )
+      enter.acquire()
+      updating.cancel()
+      store.close()
+    })
+    let reopened = CheckpointStore::open(dir)
+    defer reopened.close()
+    assert_true(
+      reopened.current().revision == 9UL || reopened.current().revision == 10UL,
+    )
+    assert_eq(reopened.current().revision, store.current().revision)
+    assert_eq(reopened.current().payload, store.current().payload)
+  })
+}
+
+///|
+async test "queued cancellation skips publication and callbacks observe only a committed revision" {
+  with_checkpoint_directory(dir => {
+    let store = CheckpointStore::initialize(dir, {
+      revision: 2UL,
+      payload: b"old",
+    })
+    defer store.close()
+    let next : PolicySnapshot = { revision: 3UL, payload: b"new", }
+    let called : Array[UInt64] = []
+    let on_commit = () => called.push(store.current().revision)
+    let queued = @async.Semaphore(1, initial_value=0)
+    store.mutex.acquire()
+    @async.with_task_group(group => {
+      let writer = group.spawn(
+        () => {
+          queued.release()
+          store.commit_if_newer(next, on_commit)
+        },
+        allow_failure=true,
+      )
+      queued.acquire()
+      writer.cancel()
+      store.mutex.release()
+    })
+    assert_eq(store.current().revision, 2UL)
+    assert_true(called.is_empty())
+    assert_eq(read_committed_checkpoint(dir + "/policy.snapshot").revision, 2UL)
+    assert_true(store.commit_if_newer(next, on_commit) is Applied)
+    assert_true(store.commit_if_newer(next, on_commit) is AlreadyCurrent)
+    assert_true(
+      store.commit_if_newer({ ..next, revision: 0UL, }, on_commit) is Stale,
+    )
+    assert_eq(called, [3UL])
+  })
+}

@@ -1,0 +1,214 @@
+///|
+#derive(Debug)
+pub(all) suberror CheckpointStoreError {
+  DirectoryRequired
+  NotRegularFile
+  StoreBusy
+  StoreClosed
+  SnapshotAlreadyExists
+  InvalidSnapshotSize
+  InvalidSnapshotHeader
+  InvalidSnapshotDigest
+}
+
+///|
+/// An exclusive, process-restart checkpoint in a trusted local directory.
+pub struct CheckpointStore {
+  priv snapshot_path : String
+  priv pending_path : String
+  priv lock_file : @fs.File
+  priv mutex : @async.Mutex
+  priv mut closed : Bool
+  priv mut snapshot : PolicySnapshot
+}
+
+///|
+async fn checkpoint_entry_kind(path : String) -> @fs.FileKind? {
+  Some(@fs.kind(path, follow_symlink=false)) catch {
+    @os_error.OSError(_) as err if err.is_ENOENT() => None
+    err => raise err
+  }
+}
+
+///|
+async fn read_committed_checkpoint(path : String) -> PolicySnapshot {
+  guard @fs.kind(path, follow_symlink=false) is Regular else {
+    raise NotRegularFile
+  }
+  let file = @fs.open(path, mode=ReadOnly)
+  defer file.close()
+  guard file.kind() is Regular else { raise NotRegularFile }
+  let size = file.size()
+  guard size > 0L && size <= checkpoint_max_file_bytes.to_int64() else {
+    raise InvalidSnapshotSize
+  }
+  let data = file.read_exactly_at(size.to_int(), position=0L)
+  let probe = FixedArray::make(1, b'\x00')
+  guard file.read_at(probe, position=size) == 0 else {
+    raise InvalidSnapshotSize
+  }
+  decode_checkpoint(data)
+}
+
+///|
+async fn publish_checkpoint(
+  snapshot_path : String,
+  pending_path : String,
+  snapshot : PolicySnapshot,
+  replace~ : Bool,
+) -> Unit {
+  let data = encode_checkpoint(snapshot)
+  match checkpoint_entry_kind(snapshot_path) {
+    Some(_) if !replace => raise SnapshotAlreadyExists
+    Some(Regular) => ()
+    None if !replace => ()
+    _ => raise NotRegularFile
+  }
+  // A regular pending file can survive a killed writer. Unlink its local
+  // directory entry and create a fresh inode rather than truncating it.
+  match checkpoint_entry_kind(pending_path) {
+    Some(Regular) => @fs.remove(pending_path)
+    None => ()
+    _ => raise NotRegularFile
+  }
+  let pending = @fs.create(pending_path, allow_existing=false, permission=0o600)
+  let mut published = false
+  defer (if !published { @fs.remove(pending_path) catch { _ => () } })
+  {
+    defer pending.close()
+    pending.write(data)
+    pending.sync()
+  }
+  @fs.rename(pending_path, snapshot_path, replace~)
+  published = true
+}
+
+///|
+async fn acquire_checkpoint_store(
+  directory : String,
+  initial : PolicySnapshot?,
+) -> CheckpointStore {
+  guard !directory.is_empty() &&
+    !directory.contains("\u0000") &&
+    @fs.kind(directory, follow_symlink=false) is Directory else {
+    raise DirectoryRequired
+  }
+  let base = @fs.realpath(directory)
+  let sep = if @async.platform is Windows { "\\" } else { "/" }
+  let prefix = if base.has_suffix(sep) { base } else { base + sep }
+  let lock_path = prefix + "policy.lock"
+  let snapshot_path = prefix + "policy.snapshot"
+  let pending_path = prefix + "policy.pending"
+  match checkpoint_entry_kind(lock_path) {
+    None | Some(Regular) => ()
+    _ => raise NotRegularFile
+  }
+  // Cooperating processes only ever create this name. Keeping its inode
+  // across close/reopen makes all opens contend on the same OS lock.
+  let lock_file = @fs.open(
+    lock_path,
+    mode=ReadWrite,
+    create_mode=OpenOrCreate,
+    permission=0o600,
+  )
+  let mut retained = false
+  defer (if !retained { lock_file.close() })
+  guard lock_file.kind() is Regular else { raise NotRegularFile }
+  guard lock_file.try_lock(Exclusive) else { raise StoreBusy }
+  let snapshot = match initial {
+    Some(snapshot) => {
+      publish_checkpoint(snapshot_path, pending_path, snapshot, replace=false)
+      snapshot
+    }
+    None => read_committed_checkpoint(snapshot_path)
+  }
+  let store = {
+    snapshot_path,
+    pending_path,
+    lock_file,
+    mutex: @async.Mutex(),
+    closed: false,
+    snapshot,
+  }
+  retained = true
+  store
+}
+
+///|
+/// Initialize a new checkpoint in an existing directory, holding the writer
+/// lock until close. An existing snapshot always causes initialization to fail.
+pub async fn CheckpointStore::initialize(
+  directory : String,
+  initial : PolicySnapshot,
+) -> CheckpointStore {
+  @async.protect_from_cancel(() => {
+    acquire_checkpoint_store(directory, Some(initial))
+  })
+}
+
+///|
+/// Open and verify the committed checkpoint. A pending file is never loaded.
+pub async fn CheckpointStore::open(directory : String) -> CheckpointStore {
+  @async.protect_from_cancel(() => acquire_checkpoint_store(directory, None))
+}
+
+///|
+/// Read the last snapshot published by this handle, including after close.
+pub fn CheckpointStore::current(self : CheckpointStore) -> PolicySnapshot {
+  self.snapshot
+}
+
+///|
+/// Publish a newer snapshot with a synced, same-directory atomic rename.
+pub async fn CheckpointStore::save_if_newer(
+  self : CheckpointStore,
+  next : PolicySnapshot,
+) -> PolicyUpdate {
+  self.commit_if_newer(next, () => ())
+}
+
+///|
+async fn CheckpointStore::commit_if_newer(
+  self : CheckpointStore,
+  next : PolicySnapshot,
+  on_commit : () -> Unit,
+) -> PolicyUpdate {
+  self.mutex.acquire()
+  defer self.mutex.release()
+  // The mutex can hand off ownership to an already cancelled waiter.
+  // Deliver that cancellation before entering the protected file commit.
+  if @async.is_being_cancelled() {
+    @async.pause()
+  }
+  guard !self.closed else { raise StoreClosed }
+  if next.revision == self.snapshot.revision {
+    return AlreadyCurrent
+  }
+  if next.revision < self.snapshot.revision {
+    return Stale
+  }
+  @async.protect_from_cancel(() => {
+    publish_checkpoint(
+      self.snapshot_path,
+      self.pending_path,
+      next,
+      replace=true,
+    )
+    self.snapshot = next
+    on_commit()
+  })
+  Applied
+}
+
+///|
+/// Finish any active publication, release the process lock, and reject later saves.
+pub async fn CheckpointStore::close(self : CheckpointStore) -> Unit nocancel {
+  @async.protect_from_cancel(() => {
+    self.mutex.acquire()
+    defer self.mutex.release()
+    if !self.closed {
+      self.closed = true
+      self.lock_file.close()
+    }
+  })
+}

@@ -1,0 +1,22 @@
+///|
+async fn serve_checkpoint_orders(directory : String) -> Unit {
+  @transport.with_checkpoint_server(
+    directory,
+    bytes => compile_reader_service(bytes[:]),
+    live => {
+      @async.any([
+        () => live.server.serve(host="127.0.0.1", port=19001),
+        () => {
+          read_snapshot_lines(@stdio.stdin, line => {
+            let result = update_reply(live.apply(parse_snapshot_line(line))) catch {
+              _ => "rejected"
+            }
+            @stdio.stdout.write(
+              result + " " + live.current_revision().to_string() + "\n",
+            )
+          })
+        },
+      ])
+    },
+  )
+}

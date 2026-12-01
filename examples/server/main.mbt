@@ -47,6 +47,18 @@ async fn main {
     serve_versioned_orders()
     return
   }
+  if args is [_, "checkpoint-init", directory] {
+    let store = @transport.CheckpointStore::initialize(directory, {
+      revision: 0UL,
+      payload: b"empty",
+    })
+    store.close()
+    return
+  }
+  if args is [_, "reload-checkpoint", directory] {
+    serve_checkpoint_orders(directory)
+    return
+  }
   if args is [_, "readiness", ..] {
     let port = match args {
       [_, _] => 19001
@@ -112,7 +124,7 @@ async fn main {
       ).without_upstream_authorization()
     _ =>
       fail(
-        "Usage: server simple | bearer | tenant | async | route | principal | jwt | scopes | roles | reload | reload-versioned | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
+        "Usage: server simple | bearer | tenant | async | route | principal | jwt | scopes | roles | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
       )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)

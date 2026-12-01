@@ -25,11 +25,27 @@ pub fn new_versioned_server(@envoy_ext_authz.Service, revision~ : UInt64, readin
 
 pub async fn serve(@envoy_ext_authz.Service, host? : String, port? : Int32) -> Unit
 
+pub async fn[R] with_checkpoint_async_server(String, (Bytes) -> @envoy_ext_authz.AsyncService raise, async (CheckpointServer[@envoy_ext_authz.AsyncService]) -> R, readiness? : Readiness, policy_timeout_ms? : Int32, max_in_flight? : Int32) -> R
+
+pub async fn[R] with_checkpoint_server(String, (Bytes) -> @envoy_ext_authz.Service raise, async (CheckpointServer[@envoy_ext_authz.Service]) -> R, readiness? : Readiness) -> R
+
 // Errors
 #derive(@debug.Debug)
 pub(all) suberror AsyncServerConfigError {
   InvalidPolicyTimeout
   InvalidMaxInFlight
+}
+
+#derive(@debug.Debug)
+pub(all) suberror CheckpointStoreError {
+  DirectoryRequired
+  NotRegularFile
+  StoreBusy
+  StoreClosed
+  SnapshotAlreadyExists
+  InvalidSnapshotSize
+  InvalidSnapshotHeader
+  InvalidSnapshotDigest
 }
 
 #derive(@debug.Debug)
@@ -41,6 +57,27 @@ pub(all) suberror MutualTlsError {
 }
 
 // Types and methods
+pub struct CheckpointServer[T] {
+  server : @net.GrpcServer
+  // private fields
+}
+pub async fn[T] CheckpointServer::apply(Self[T], PolicySnapshot) -> PolicyUpdate
+pub fn[T] CheckpointServer::current_revision(Self[T]) -> UInt64
+
+pub struct CheckpointStore {
+  // private fields
+}
+pub async fn CheckpointStore::close(Self) -> Unit nocancel
+pub fn CheckpointStore::current(Self) -> PolicySnapshot
+pub async fn CheckpointStore::initialize(String, PolicySnapshot) -> Self
+pub async fn CheckpointStore::open(String) -> Self
+pub async fn CheckpointStore::save_if_newer(Self, PolicySnapshot) -> PolicyUpdate
+
+pub(all) struct PolicySnapshot {
+  revision : UInt64
+  payload : Bytes
+}
+
 #derive(Eq, @debug.Debug)
 pub(all) enum PolicyUpdate {
   Applied

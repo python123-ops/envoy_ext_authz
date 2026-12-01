@@ -3,9 +3,12 @@ supported_targets = "native"
 import {
   "python123-ops/envoy_ext_authz" @authz,
   "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/os_error",
   "moonbitlang/core/bench",
   "moonbitlang/core/encoding/utf8",
   "moonbitstack/mooncred/x509",
+  "moonbitstack/mooncrypt/hash/sha2",
   "moonbitstack/moonrpc/service" @health,
   "moonbitstack/moonrpc/net" @grpc,
   "moonbitstack/moonrpc/stream",

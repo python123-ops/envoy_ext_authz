@@ -297,6 +297,15 @@ def wait_for_health(admin_port, expected_count):
                          f"{membership}={stats.get(membership)}, {counter}={stats.get(counter)}")
 
 
+def configure_health_probe(config, authz, probe):
+    authz["health_checks"] = [{
+        "timeout": "0.5s", "interval": "0.2s", "no_traffic_interval": "0.2s",
+        "healthy_threshold": 1, "unhealthy_threshold": 1, **probe,
+    }]
+    authz["common_lb_config"] = {"healthy_panic_threshold": {"value": 0}, "update_merge_window": "0s"}
+    config["admin"] = {"address": {"socket_address": {"address": "127.0.0.1", "port_value": 0}}}
+
+
 def verify_readiness(args, tmp, upstream, envoy):
     config = yaml.safe_load(CONFIG.read_text())
     authz = next(c for c in config["static_resources"]["clusters"] if c["name"] == "authz")
@@ -305,13 +314,9 @@ def verify_readiness(args, tmp, upstream, envoy):
     endpoints.append({"endpoint": {"address": {
         "socket_address": {"address": "127.0.0.1", "port_value": replica_port},
     }}})
-    authz["health_checks"] = [{
-        "timeout": "0.5s", "interval": "0.2s", "no_traffic_interval": "0.2s",
-        "healthy_threshold": 1, "unhealthy_threshold": 1,
+    configure_health_probe(config, authz, {
         "grpc_health_check": {"service_name": "envoy.service.auth.v3.Authorization"},
-    }]
-    authz["common_lb_config"] = {"healthy_panic_threshold": {"value": 0}, "update_merge_window": "0s"}
-    config["admin"] = {"address": {"socket_address": {"address": "127.0.0.1", "port_value": 0}}}
+    })
     config_path = tmp / "readiness.yaml"
     config_path.write_text(yaml.safe_dump(config))
     address_path = tmp / "admin.addr"
@@ -1043,6 +1048,107 @@ def verify_versioned_reload(args, tmp, upstream, envoy):
     return cases
 
 
+def verify_checkpoint(args, tmp, upstream, envoy):
+    directory = tmp / "checkpoint"
+    directory.mkdir(mode=0o700)
+    active = directory / "policy.snapshot"
+    command = [str(args.server), "reload-checkpoint", str(directory)]
+    initialize = [str(args.server), "checkpoint-init", str(directory)]
+    config = yaml.safe_load(CONFIG.read_text())
+    authz = next(c for c in config["static_resources"]["clusters"] if c["name"] == "authz")
+    configure_health_probe(config, authz, {"tcp_health_check": {}})
+    config_path = tmp / "checkpoint-envoy.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+    address_path = tmp / "checkpoint-admin.addr"
+    cases = []
+
+    def expect_exit(argv, *, success):
+        # Keep stdin open: EOF must not be the reason a bad checkpoint exits.
+        with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL) as process:
+            try:
+                code = process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise AssertionError(f"{argv[1]} did not exit during startup")
+        if (code == 0) != success:
+            raise AssertionError(f"{argv[1]} returned unexpected exit status {code}")
+        return code
+
+    @contextmanager
+    def instance(label, admin_port):
+        log = tmp / ("checkpoint-" + label + ".log")
+        with running(command, log, 19001, stdin=subprocess.PIPE) as service, log.open("rb") as output:
+            wait_for_health(admin_port, 1)
+
+            def update(line, expected):
+                return send_reload_update(service, output, line + b"\n", expected)
+
+            yield service, update
+        wait_for_health(admin_port, 0)
+
+    def crash(service):
+        service.kill()
+        if service.wait(timeout=5) != -signal.SIGKILL:
+            raise AssertionError("checkpoint service did not terminate by SIGKILL")
+
+    def check(name, status, user="alice", **details):
+        headers = {"Authorization": "Bearer " + user + "-demo", "x-authenticated-user": "forged"}
+        case = verify_request(upstream, name, status, headers=headers, user=user if status == 200 else None,
+                              upstream_authorization=False if status == 200 else None)
+        cases.append({**case, **details})
+
+    gateway = envoy + [str(config_path), "--admin-address-path", str(address_path)]
+    with running(gateway, tmp / "checkpoint-envoy.log", 19000):
+        admin_port = int(address_path.read_text().strip().rsplit(":", 1)[1])
+        wait_for_health(admin_port, 0)
+        code = expect_exit(command, success=False)
+        if active.exists():
+            raise AssertionError("starting without a checkpoint unexpectedly created one")
+        check("missing checkpoint prevents startup", 503, startup_exit=code)
+        expect_exit(initialize, success=True)
+
+        with instance("first", admin_port) as (service, update):
+            ack = update(b"0 acme=alice", b"current 0")
+            check("initialized checkpoint has no grants", 403, snapshot_ack=ack)
+            ack = update(b"1 acme=alice", b"applied 1")
+            check("checkpointed grant authorizes its reader", 200, snapshot_ack=ack)
+            ack = update(b"2 empty", b"applied 2")
+            check("checkpointed empty policy revokes its reader", 403, snapshot_ack=ack)
+            crash(service)
+
+        saved = active.read_bytes()
+        code = expect_exit(initialize, success=False)
+        if not saved or active.read_bytes() != saved:
+            raise AssertionError("reinitialization changed the persisted policy")
+        with instance("after-revocation", admin_port) as (service, update):
+            check("revocation survives SIGKILL and refused reinitialization", 403,
+                  previous_exit_signal="SIGKILL", reinit_exit=code)
+            ack = update(b"1 acme=alice", b"stale 2")
+            check("old grant cannot undo a restored revocation", 403, snapshot_ack=ack)
+            ack = update(b"2 acme=alice", b"current 2")
+            check("same revision cannot replace a restored revocation", 403, snapshot_ack=ack)
+            ack = update(b"3 acme=unknown", b"rejected 2")
+            check("invalid candidate leaves restored revision unchanged", 403, snapshot_ack=ack)
+            ack = update(b"3 acme=bob", b"applied 3")
+            crash(service)
+
+        with instance("after-grant", admin_port) as (service, update):
+            check("acknowledged reader grant survives immediate SIGKILL", 200, "bob",
+                  previous_exit_signal="SIGKILL", before_crash_ack=ack)
+            ack = update(b"3 acme=alice", b"current 3")
+            check("restored grant keeps its subject and revision", 403, snapshot_ack=ack)
+            service.stdin.close()
+            if service.wait(timeout=5) != 0:
+                raise AssertionError("checkpoint service failed to stop on EOF")
+
+        saved = active.read_bytes()
+        active.write_bytes(saved[:-1] + bytes([saved[-1] ^ 1]))
+        code = expect_exit(command, success=False)
+        check("corrupt checkpoint prevents startup", 503, "bob", startup_exit=code)
+    return cases
+
+
 def benchmark(count, workers, expected_identity):
     def batch(size):
         samples = []
@@ -1161,6 +1267,7 @@ def verify(args, tmp, upstream):
     cases.extend(verify_jwt_roles(args, jwt_directory, upstream, envoy, key, valid))
     cases.extend(verify_reload(args, tmp, upstream, envoy))
     cases.extend(verify_versioned_reload(args, tmp, upstream, envoy))
+    cases.extend(verify_checkpoint(args, tmp, upstream, envoy))
     if args.samples:
         config = yaml.safe_load(CONFIG.read_text())
         manager = http_manager(config)

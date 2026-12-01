@@ -1,7 +1,5 @@
 ///|
-fn compile_versioned_snapshot(
-  line : BytesView,
-) -> (UInt64, @authz.Service) raise {
+fn parse_snapshot_line(line : BytesView) -> @transport.PolicySnapshot raise {
   guard line.length() <= max_snapshot_bytes &&
     line.find(b" ") is Some(separator) &&
     separator > 0 &&
@@ -11,7 +9,16 @@ fn compile_versioned_snapshot(
   let field = @utf8.decode(line[:separator])
   let revision = @string.parse_uint64(field, radix=10)
   guard revision.to_string() == field else { fail("Invalid decimal revision") }
-  (revision, compile_reader_service(line[separator + 1:]))
+  { revision, payload: line[separator + 1:].to_owned(), }
+}
+
+///|
+fn update_reply(update : @transport.PolicyUpdate) -> String {
+  match update {
+    Applied => "applied"
+    AlreadyCurrent => "current"
+    Stale => "stale"
+  }
 }
 
 ///|
@@ -20,12 +27,9 @@ fn apply_versioned_snapshot(
   line : BytesView,
 ) -> String {
   let result = try {
-    let (revision, next) = compile_versioned_snapshot(line)
-    match live.replace_if_newer(next, revision~) {
-      Applied => "applied"
-      AlreadyCurrent => "current"
-      Stale => "stale"
-    }
+    let snapshot = parse_snapshot_line(line)
+    let next = compile_reader_service(snapshot.payload[:])
+    update_reply(live.replace_if_newer(next, revision=snapshot.revision))
   } catch {
     _ => "rejected"
   }

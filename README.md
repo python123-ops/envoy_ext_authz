@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.13` 源码还支持异步策略、按版本热更新、路由权限、就绪探测、Bearer 凭据处理和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户和角色，或路由要求的 OAuth 权限来授权。使用 rc.13 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.13` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.14` 源码还支持异步策略、按版本热更新、检查点恢复、路由权限、就绪探测、Bearer 凭据处理和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户和角色，或路由要求的 OAuth 权限来授权。使用 rc.14 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.14` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -332,6 +332,35 @@ fn install_order_snapshot(
 
 示例要求版本号使用无前导零的十进制写法，版本号、分隔空格和权限表合计最多 1024 字节。无效配置会返回 `rejected` 和当前版本号，修正后可以重试同一候选版本。需要恢复历史策略时，用更高版本号重新发布那份内容。版本顺序在单个运行中的服务器实例内生效。重启后若要继续拦截旧消息，部署方需同时恢复已保存的策略及其对应版本号，再接收订阅更新。示例每次从版本 0 和空权限表启动。[版本化订单示例](examples/server/versioned.mbt)
 
+### 进程重启后恢复已生效的策略
+
+需要跨进程重启保留撤权结果时，可使用文件检查点。首次部署调用 `CheckpointStore::initialize(directory, initial)`，传入初始版本及策略原文，并在初始化结束后调用 `close()`。后续启动使用已有目录。SDK 会先校验快照的长度、格式和 SHA-256 摘要，再调用业务方的 `build` 编译策略。读取或编译失败时，服务在开放监听前报错。
+
+```moonbit
+async fn serve_saved_orders(
+  directory : String,
+  build : (Bytes) -> @authz.Service raise,
+  subscribe : (async (@transport.PolicySnapshot) -> @transport.PolicyUpdate) -> Unit,
+) -> Unit {
+  @transport.with_checkpoint_server(directory, build, live => {
+    subscribe(snapshot => live.apply(snapshot))
+    live.server.serve(host="127.0.0.1", port=19001)
+  })
+}
+```
+
+异步授权策略使用 `with_checkpoint_async_server`。在回调内运行监听器和更新任务。新版本通过业务校验后，SDK 将版本号和最多 64 KiB 的策略原文写入同目录的临时文件，同步文件内容，原子替换 `policy.snapshot`，再切换服务并返回 `Applied`。编译或写入失败时保留原策略，可修正后重试同一候选版本。
+
+以下命令启动订单示例。第一、二行用于首次部署，重启时只运行第三行。
+
+```sh
+mkdir -m 700 order-checkpoint
+moon run examples/server --target native -- checkpoint-init order-checkpoint
+moon run examples/server --target native -- reload-checkpoint order-checkpoint
+```
+
+在标准输入依次提交 `1 acme=alice` 和 `2 empty`。收到 `applied 2` 后终止并重新启动服务，再提交 `1 acme=alice`，服务会返回 `stale 2`，订单仍返回 403。每个运行实例独占一个可信的本地目录。摘要用于发现文件损坏，目录写权限和备份恢复流程决定哪些策略文件可信。将旧备份覆盖到目录也会恢复旧版本号。本版验证覆盖进程被强制结束后重启，整机断电恢复和网络文件系统未做验收。[检查点示例](examples/server/checkpoint.mbt) · [传输接口](transport/pkg.generated.mbti)
+
 ## 运行订单示例
 
 ```sh
@@ -341,7 +370,7 @@ moon build --target native --release examples/server
 python3 verification/run.py
 ```
 
-最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`tenant`、`async`、`route`、`readiness`、`bearer`、`mtls`、`principal`、`jwt`、`scopes`、`roles`、`reload`、`reload-versioned` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19005，以及一个随机分配的回环管理端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
+最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`tenant`、`async`、`route`、`readiness`、`bearer`、`mtls`、`principal`、`jwt`、`scopes`、`roles`、`reload`、`reload-versioned`、`reload-checkpoint` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19005，以及一个随机分配的回环管理端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
 
 `route` 验收使用 `Host: orders.example.test`，会在调整网关配置后重复发送同一请求。`readiness` 验收则启动两个鉴权实例，检查网关识别的健康实例数，以及第一个实例停止接流、退出后订单请求能否到达上游。单独运行 `moon run examples/server --target native -- readiness` 后，在标准输入逐行输入 `ready`、`drain`、`ready` 即可切换状态，关闭输入后进程退出。可在 `readiness` 后传入第二个实例的端口。[就绪控制示例](examples/server/readiness.mbt) · [就绪探测验收结果](verification/readiness-results.json)
 
@@ -374,6 +403,8 @@ rc.11 通过了 133 个场景。新增 16 个角色授权场景中，3 个获准
 rc.12 通过了 150 个场景。新增 17 个热更新场景使用同一进程和同一网关。租户读者从 Alice 改为 Bob 后，Alice 的下一次读取返回 403，Bob 获准读取同一订单。4 次无效更新均保留了上一次生效的权限表。关闭示例后网关返回 503，上游收到的请求数没有增加。[rc.12 联调结果](verification/policy-reload-results.json)
 
 rc.13 通过了 163 个场景。新增 13 个版本更新场景中，版本 2 撤权后，迟到的版本 1 和内容冲突的版本 2 均未恢复 Alice 的权限。版本 3 的无效快照被拒绝，修正后以同一版本重新提交成功。8 个被拒绝的订单请求均未到达上游。[rc.13 联调结果](verification/versioned-policy-results.json)
+
+rc.14 通过了 174 个场景。新增 11 个检查点场景使用同一台 Envoy。撤权后强制结束并重启鉴权进程，Alice 再次读取订单仍收到 403。随后授予 Bob 读取权限，收到更新回执后立即强制结束进程，重启后 Bob 仍能访问。检查点缺失或校验失败时，进程以非零状态退出，网关返回 503，两次请求均未到达上游。[rc.14 联调结果](verification/checkpoint-results.json)
 
 ## 性能复现
 

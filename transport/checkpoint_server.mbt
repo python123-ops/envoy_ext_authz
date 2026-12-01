@@ -1,0 +1,90 @@
+///|
+/// A versioned authorization server backed by an exclusively held checkpoint.
+pub struct CheckpointServer[T] {
+  server : @grpc.GrpcServer
+  priv live : VersionedServer[T]
+  priv store : CheckpointStore
+  priv build : (Bytes) -> T raise
+}
+
+///|
+pub fn[T] CheckpointServer::current_revision(
+  self : CheckpointServer[T],
+) -> UInt64 {
+  self.live.current_revision()
+}
+
+///|
+/// Compile the snapshot, commit it to disk, then install it for new checks.
+/// A failed build or write leaves the previously installed service in place.
+pub async fn[T] CheckpointServer::apply(
+  self : CheckpointServer[T],
+  snapshot : PolicySnapshot,
+) -> PolicyUpdate {
+  guard snapshot.payload.length() <= checkpoint_max_payload_bytes else {
+    raise CheckpointStoreError::InvalidSnapshotSize
+  }
+  let next = (self.build)(snapshot.payload)
+  // Switch the compiled service under the same writer lock as the file commit.
+  self.store.commit_if_newer(snapshot, () => {
+    ignore(self.live.replace_if_newer(next, revision=snapshot.revision))
+  })
+}
+
+///|
+async fn[T, R] with_checkpoint(
+  directory : String,
+  build : (Bytes) -> T raise,
+  start : (T, UInt64) -> VersionedServer[T] raise,
+  run : async (CheckpointServer[T]) -> R,
+) -> R {
+  let store = CheckpointStore::open(directory)
+  defer store.close()
+  let initial = store.current()
+  let live = start(build(initial.payload), initial.revision)
+  run({ server: live.server, live, store, build, })
+}
+
+///|
+/// Restore and compile the saved service before handing the server to run.
+/// Run the listener and update tasks within the callback's lifetime.
+pub async fn[R] with_checkpoint_server(
+  directory : String,
+  build : (Bytes) -> @authz.Service raise,
+  run : async (CheckpointServer[@authz.Service]) -> R,
+  readiness? : Readiness,
+) -> R {
+  with_checkpoint(
+    directory,
+    build,
+    (service, revision) => new_versioned_server(service, revision~, readiness?),
+    run,
+  )
+}
+
+///|
+/// Restore an asynchronous authorization service and keep admission limits
+/// shared across all subsequent checkpoint updates.
+pub async fn[R] with_checkpoint_async_server(
+  directory : String,
+  build : (Bytes) -> @authz.AsyncService raise,
+  run : async (CheckpointServer[@authz.AsyncService]) -> R,
+  readiness? : Readiness,
+  policy_timeout_ms~ : Int32 = default_policy_timeout_ms,
+  max_in_flight~ : Int32 = default_max_in_flight,
+) -> R {
+  with_checkpoint(
+    directory,
+    build,
+    (service, revision) => {
+      new_versioned_async_server(
+        service,
+        revision~,
+        readiness?,
+        policy_timeout_ms~,
+        max_in_flight~,
+      )
+    },
+    run,
+  )
+}
