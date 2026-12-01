@@ -33,7 +33,7 @@ jobs:
           moon build --release --target native examples/server
       - name: Verify with Envoy 1.40.2
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y openssl python3-yaml
+          sudo apt-get update -qq && sudo apt-get install -y curl openssl python3-yaml
           curl -fsSL --retry 3 https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.40.2-linux-x86_64 -o "$RUNNER_TEMP/envoy"
           echo "1d64506e25c1844f146162ddb2ece7010fa4e784faddb40a079021491f1f03cc  $RUNNER_TEMP/envoy" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/envoy"

@@ -23,6 +23,7 @@ import yaml
 
 
 CONFIG = Path(__file__).with_name("envoy.yaml")
+IDENTITY_CONFIG = Path(__file__).resolve().parents[1] / "examples/gateway-identity/envoy.yaml"
 ORDER = "/tenants/acme/orders/1"
 HEADERS = {"Authorization": "Bearer alice-demo"}
 
@@ -92,9 +93,9 @@ def permission_directory():
 
 
 @contextmanager
-def running(command, log, port, *, stdin=None):
+def running(command, log, port, *, stdin=None, cwd=None):
     with log.open("wb") as output, subprocess.Popen(
-        command, stdin=stdin, stdout=output, stderr=subprocess.STDOUT
+        command, cwd=cwd, stdin=stdin, stdout=output, stderr=subprocess.STDOUT
     ) as process:
         try:
             deadline = time.monotonic() + 12
@@ -360,26 +361,47 @@ def issue_test_certificates(directory):
                 "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
                 "-addext", "keyUsage=critical,keyCertSign,cRLSign",
                 "-keyout", ca + ".key", "-out", ca + ".pem")
-    for serial, (name, ca, usage, dns_name) in enumerate([
-        ("server", "server-ca", "serverAuth", "authz.example.test"),
-        ("gateway", "gateway-ca", "clientAuth", "envoy.example.test"),
-        ("server-only-gateway", "gateway-ca", "serverAuth", "envoy.example.test"),
-        ("foreign-gateway", "foreign", "clientAuth", "envoy.example.test"),
+    gateway_dns = "DNS:envoy.example.test"
+    orders_sans = gateway_dns + ",URI:spiffe://example.test/gateway/orders"
+    for serial, (name, ca, usage, sans) in enumerate([
+        ("server", "server-ca", "serverAuth", "DNS:authz.example.test"),
+        ("gateway", "gateway-ca", "clientAuth", gateway_dns),
+        ("server-only-gateway", "gateway-ca", "serverAuth", gateway_dns),
+        ("foreign-gateway", "foreign", "clientAuth", orders_sans),
+        ("gateway-orders", "gateway-ca", "clientAuth", orders_sans),
+        ("gateway-orders-revoked", "gateway-ca", "clientAuth", orders_sans),
+        ("gateway-orders-renewed", "gateway-ca", "clientAuth", orders_sans),
+        ("gateway-orders-reader", "gateway-ca", "clientAuth", orders_sans + "-reader"),
     ], start=1):
-        openssl("req", "-new", *key_flags, "-subj", "/CN=" + name,
+        common_name = "gateway" if usage == "clientAuth" else name
+        openssl("req", "-new", *key_flags, "-subj", "/CN=" + common_name,
                 "-keyout", name + ".key", "-out", name + ".csr")
         (directory / "leaf.ext").write_text(
             "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
-            f"extendedKeyUsage={usage}\nsubjectAltName=DNS:{dns_name}\n"
+            f"extendedKeyUsage={usage}\nsubjectAltName={sans}\n"
         )
         openssl("x509", "-req", "-in", name + ".csr", "-CA", ca + ".pem",
                 "-CAkey", ca + ".key", "-set_serial", str(serial), "-days", "1",
                 "-sha256", "-extfile", "leaf.ext", "-out", name + ".pem")
 
+    (directory / "gateway-ca.index").write_text("")
+    (directory / "gateway-ca.crlnumber").write_text("01\n")
+    (directory / "gateway-ca.cnf").write_text(
+        "[ca]\ndefault_ca=gateway\n[gateway]\n"
+        "database=gateway-ca.index\ncertificate=gateway-ca.pem\nprivate_key=gateway-ca.key\n"
+        "crlnumber=gateway-ca.crlnumber\ndefault_md=sha256\ndefault_crl_days=1\n"
+        "crl_extensions=crl_ext\n[crl_ext]\nauthorityKeyIdentifier=keyid:always\n"
+    )
+    openssl("ca", "-config", "gateway-ca.cnf", "-revoke", "gateway-orders-revoked.pem",
+            "-crl_reason", "superseded")
+    openssl("ca", "-config", "gateway-ca.cnf", "-gencrl", "-out", "gateway-crl.pem")
 
-def mtls_gateway_config(directory, client, ca, dns_name):
+
+def mtls_gateway_config(directory, client, ca, dns_name, *, authz_port=19001):
     config = yaml.safe_load(CONFIG.read_text())
     cluster = next(c for c in config["static_resources"]["clusters"] if c["name"] == "authz")
+    endpoint = cluster["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]
+    endpoint["address"]["socket_address"]["port_value"] = authz_port
     common = {
         "tls_params": {"tls_minimum_protocol_version": "TLSv1_3",
                        "tls_maximum_protocol_version": "TLSv1_3",
@@ -406,10 +428,7 @@ def mtls_gateway_config(directory, client, ca, dns_name):
     return config
 
 
-def verify_mtls(args, tmp, upstream, envoy):
-    directory = tmp / "mtls"
-    directory.mkdir(mode=0o700)
-    issue_test_certificates(directory)
+def verify_mtls(args, tmp, upstream, envoy, directory):
     server_name = "authz.example.test"
     valid = ("gateway", "server-ca", server_name)
     service = [str(args.server), "mtls", str(directory / "server.pem"),
@@ -439,6 +458,94 @@ def verify_mtls(args, tmp, upstream, envoy):
                                                 headers={"Authorization": "Bearer bob-demo"}))
                 if authz.poll() is not None:
                     raise AssertionError("authorization service exited during mTLS checks")
+    return cases
+
+
+def verify_gateway_identity(args, tmp, upstream, envoy, directory):
+    # Use the deployed sample verbatim, including its paths relative to cwd.
+    (directory / "authz-chain.pem").symlink_to("server.pem")
+    (directory / "authz-key.pem").symlink_to("server.key")
+    sidecar = envoy.copy()
+    if os.sep in sidecar[0]:
+        sidecar[0] = str(Path(sidecar[0]).resolve())
+    cases = []
+    approved_uri = "spiffe://example.test/gateway/orders"
+    forged_headers = {**HEADERS, "X-Forwarded-Client-Cert": "URI=" + approved_uri,
+                      "X-Gateway-Identity": approved_uri}
+    with ExitStack() as processes:
+        authz = processes.enter_context(running([str(args.server), "readiness"],
+                                                tmp / "identity-authz.log", 19001,
+                                                stdin=subprocess.PIPE))
+        authz.stdin.write(b"ready\n")
+        authz.stdin.flush()
+        proxy = processes.enter_context(running(sidecar + [str(IDENTITY_CONFIG)],
+                                               tmp / "identity-sidecar.log", 19005, cwd=directory))
+        for name, client, expected in [
+            ("allowed gateway URI", "gateway-orders", 200),
+            ("service ingress requires a client certificate", None, 503),
+            ("allowed URI under untrusted CA", "foreign-gateway", 503),
+            ("similar gateway URI", "gateway-orders-reader", 503),
+            ("gateway certificate without URI", "gateway", 503),
+            ("revoked gateway certificate", "gateway-orders-revoked", 503),
+            ("renewed gateway certificate", "gateway-orders-renewed", 200),
+        ]:
+            config = mtls_gateway_config(directory, client, "server-ca", "authz.example.test",
+                                         authz_port=19005)
+            config_path = directory / "edge-envoy.yaml"
+            config_path.write_text(yaml.safe_dump(config))
+            with running(envoy + [str(config_path)], tmp / f"edge-{client}.log", 19000):
+                cases.append(verify_request(upstream, name, expected,
+                                            user="alice" if expected == 200 else None))
+                if client == "gateway-orders":
+                    cases.append(verify_request(upstream, "approved gateway still requires business credential",
+                                                401, headers={}))
+                    cases.append(verify_request(upstream, "approved gateway still checks business permission",
+                                                403, headers={"Authorization": "Bearer bob-demo"}))
+                elif client == "gateway":
+                    cases.append(verify_request(upstream, "HTTP identity headers cannot replace gateway URI",
+                                                503, headers=forged_headers))
+                if authz.poll() is not None or proxy.poll() is not None:
+                    raise AssertionError("authorization service or its gateway exited during identity checks")
+        cases.extend(verify_identity_routes(directory))
+    return cases
+
+
+def verify_identity_routes(directory):
+    # An empty HealthCheckRequest selects the whole server. The response frame
+    # contains the two-byte protobuf encoding of HealthCheckResponse(SERVING).
+    request = bytes(5)
+    serving = bytes.fromhex("00 00 00 00 02 08 01")
+    health = "/grpc.health.v1.Health/"
+    address = "authz.example.test:19005"
+    curl = ["curl", "--disable", "--silent", "--show-error", "--noproxy", "*", "--http2",
+            "--resolve", address + ":127.0.0.1", "--cacert", "server-ca.pem",
+            "--cert", "gateway-orders.pem", "--key", "gateway-orders.key",
+            "--write-out", "\\n%{http_code} %{http_version}"]
+    cases = []
+    for name, method, path, status in [
+        ("service ingress health check", "POST", health + "Check", 200),
+        ("service ingress health watch", "POST", health + "Watch", 200),
+        ("service ingress rejects GET", "GET", health + "Check", 404),
+        ("service ingress rejects unknown RPC", "POST", health + "Other", 404),
+        ("service ingress rejects query suffix", "POST", health + "Check?extra=1", 404),
+    ]:
+        watch = path == health + "Watch"
+        command = curl + ["--max-time", "2" if watch else "5", "--request", method]
+        if status == 200:
+            command += ["--header", "content-type: application/grpc", "--header", "te: trailers",
+                        "--data-binary", "@-"]
+        # Cut off the open Watch stream after observing the initial status.
+        result = subprocess.run(command + ["https://" + address + path], cwd=directory,
+                                input=request if status == 200 else b"", capture_output=True)
+        if result.returncode != (28 if watch else 0):
+            raise AssertionError(f"{name}: curl exit {result.returncode}, {result.stderr!r}")
+        body, protocol = result.stdout.rsplit(b"\n", 1)
+        if protocol != f"{status} 2".encode() or body != (serving if status == 200 else b""):
+            raise AssertionError(f"{name}: unexpected HTTP/2 response {result.stdout!r}")
+        case = {"case": name, "http": status, "http_version": "2"}
+        if status == 200:
+            case["health_status"] = "SERVING"
+        cases.append(case)
     return cases
 
 
@@ -542,7 +649,11 @@ def verify(args, tmp, upstream):
                 if marker not in details:
                     raise AssertionError(f"missing Envoy log evidence: {marker}")
     cases.extend(verify_readiness(args, tmp, upstream, envoy))
-    cases.extend(verify_mtls(args, tmp, upstream, envoy))
+    directory = tmp / "mtls"
+    directory.mkdir(mode=0o700)
+    issue_test_certificates(directory)
+    cases.extend(verify_mtls(args, tmp, upstream, envoy, directory))
+    cases.extend(verify_gateway_identity(args, tmp, upstream, envoy, directory))
     if args.samples:
         config = yaml.safe_load(CONFIG.read_text())
         manager = http_manager(config)
@@ -579,6 +690,7 @@ def build_environment(envoy):
     return {
         "envoy": "envoy version: " + build.group(1),
         "openssl": subprocess.check_output(["openssl", "version"], text=True).strip(),
+        "curl": subprocess.check_output(["curl", "--version"], text=True).splitlines()[0].split(" (")[0],
         "platform": ", ".join(environment), "cpu_count": os.cpu_count(), "moon": "\n".join(versions),
     }
 
@@ -610,6 +722,7 @@ def main():
         **build_environment(args.envoy),
         "server_sha256": hashlib.sha256(args.server.read_bytes()).hexdigest(),
         "config_sha256": hashlib.sha256(CONFIG.read_bytes()).hexdigest(),
+        "gateway_identity_config_sha256": hashlib.sha256(IDENTITY_CONFIG.read_bytes()).hexdigest(),
         "reproduce": f"moon build --target native --release examples/server && python3 verification/run.py --samples {args.samples} --concurrency {args.concurrency}",
         "cases": cases, "benchmark": measurements,
     }

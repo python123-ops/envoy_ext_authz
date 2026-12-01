@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.6` 源码还支持异步策略、路由权限、就绪探测、Bearer 凭据处理和网关到鉴权服务的双向 TLS。使用 rc.6 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.6` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.7` 源码还支持异步策略、路由权限、就绪探测、Bearer 凭据处理和双向 TLS，并附带按证书身份限制网关接入的 Envoy 配置。使用 rc.7 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.7` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -148,6 +148,16 @@ transport_socket:
 
 持有部署凭据时，可用 `moon run examples/server --target native -- mtls authz-chain.pem authz-key.pem gateway-ca.pem` 启动回环示例。文件分别对应服务端证书链、服务端私钥和网关客户端 CA。
 
+### 只允许指定网关连接
+
+多个网关共用一个 CA 时，可在鉴权服务旁运行第二个 Envoy。业务网关通过 TLS 1.3 和 HTTP/2 连接这个入口。入口要求客户端证书链通过验证、至少一个 URI SAN 精确等于配置值，并根据 CA 签发的吊销清单（CRL）检查叶证书。身份取自 TLS 握手。通过握手后，每个订单请求仍需通过 MoonBit 的用户认证与权限检查。[服务侧 Envoy 配置](examples/gateway-identity/envoy.yaml) · [Envoy 证书验证字段](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/transport_sockets/tls/v3/common.proto)
+
+1. 让 MoonBit 服务在同一网络命名空间的 `127.0.0.1:19001` 监听明文 HTTP/2。可从源码目录运行 `moon run examples/server --target native -- readiness`，在标准输入写入一行 `ready` 启用订单策略。限制对这个回环端口的直接访问，同一命名空间中的进程能绕过入口连接它。
+2. 将服务侧配置保存为 `envoy.yaml`，在同一工作目录提供服务端证书链 `authz-chain.pem`、私钥 `authz-key.pem`、网关信任根 `gateway-ca.pem` 和网关叶证书签发方的有效 CRL `gateway-crl.pem`。将配置中的 `spiffe://example.test/gateway/orders` 替换为获准网关证书的 URI。在此目录运行 `envoy --mode validate -c envoy.yaml`，再运行 `envoy --disable-hot-restart -c envoy.yaml`。在同一主机上为两个 Envoy 启用热重启时，分别指定不同的 `--base-id`。
+3. 将业务网关的 `authz` 集群指向服务侧 Envoy 的地址和端口，使用上一节的客户端 TLS 配置，并保持 `failure_mode_allow: false`。示例入口监听 `127.0.0.1:19005`。跨主机部署时，将这个入口绑定到业务网关可达的受限地址，MoonBit 端口仍绑定回环。入口只转发 POST 调用的 `Authorization/Check`、`Health/Check` 和 `Health/Watch`。
+
+证书续签可以保留同一 URI。在 CRL 的 `nextUpdate` 前部署新清单，并重启或滚动替换服务侧 Envoy 以加载它。发生吊销时立即执行这项更新，新握手将拒绝已列入清单的序列号。需要立即撤销访问时，还要关闭使用旧验证配置建立的 HTTP/2 长连接。[网关身份联调结果](verification/gateway-identity-results.json)
+
 ## 在策略就绪后接收流量
 
 策略依赖密钥或权限快照时，可以先启动监听，让网关探测服务。为每个需要独立切换的实例创建 `@transport.Readiness::new()`，再用 `readiness.new_server(service)` 或 `readiness.new_async_server(service)` 创建服务器。初始状态是 `NOT_SERVING`。应用成功装载策略后调用 `readiness.set_ready(true)`，网关即可通过标准 gRPC 健康检查发现该实例。探测支持 `Health/Check` 与 `Health/Watch`，服务名可填写 `envoy.service.auth.v3.Authorization` 或空字符串。[gRPC 健康检查](https://grpc.io/docs/guides/health-checking/)
@@ -181,7 +191,7 @@ moon build --target native --release examples/server
 python3 verification/run.py
 ```
 
-最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`tenant`、`async`、`route`、`readiness`、`bearer` 和 `mtls`。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具和 Envoy 1.40.2，可用 `--envoy` 指定可执行文件。mTLS 用例在临时目录中创建短期证书和密钥，测试结束后删除。测试占用本机端口 19000–19004，以及一个随机分配的回环管理端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
+最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`tenant`、`async`、`route`、`readiness`、`bearer`、`mtls` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。测试在临时目录中生成短期证书、私钥和 CRL，结束后删除。测试占用本机端口 19000–19005，以及一个随机分配的回环管理端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
 
 `route` 验收使用 `Host: orders.example.test`，会在调整网关配置后重复发送同一请求。`readiness` 验收则启动两个鉴权实例，检查网关识别的健康实例数，以及第一个实例停止接流、退出后订单请求能否到达上游。单独运行 `moon run examples/server --target native -- readiness` 后，在标准输入逐行输入 `ready`、`drain`、`ready` 即可切换状态，关闭输入后进程退出。可在 `readiness` 后传入第二个实例的端口。[就绪控制示例](examples/server/readiness.mbt) · [就绪探测验收结果](verification/readiness-results.json)
 
@@ -201,7 +211,7 @@ python3 verification/run.py
 - 身份输出仅接受声明过的 `x-auth-*` 或 `x-authenticated-*` 小写名称。业务上游只信任这些头，并限制直接访问上游的网络路径。随附配置拒绝带下划线的请求头，以适配会对头名作归一化的后端。
 - 默认监听使用本机明文 HTTP/2，适用于可信的本地 Envoy。跨主机时可显式启用 TLS 1.3 和客户端证书验证。64 KiB 限额作用于单条消息和 SDK 解码输入，moonrpc 对压缩输入和多条消息的缓冲不提供整条连接的内存硬上限。
 
-`verification` 下保留了各版本当时的实测结果。rc.1 的 `linux-results.json` 含 11 个场景和延迟基线，rc.2 的 `async-results.json` 含 23 个场景，rc.3 的 `route-results.json` 含 32 个场景，rc.4 的 `readiness-results.json` 含 41 个场景，rc.5 的 `bearer-results.json` 含 46 个场景，rc.6 的 `mtls-results.json` 含 55 个场景。
+`verification` 下保留了各版本当时的实测结果。rc.1 的 `linux-results.json` 含 11 个场景和延迟基线，rc.2 的 `async-results.json` 含 23 个场景，rc.3 的 `route-results.json` 含 32 个场景，rc.4 的 `readiness-results.json` 含 41 个场景，rc.5 的 `bearer-results.json` 含 46 个场景，rc.6 的 `mtls-results.json` 含 55 个场景。rc.7 通过了 70 个场景，其中 15 个覆盖网关身份、吊销及服务侧入口路由。[rc.7 联调结果](verification/gateway-identity-results.json)
 
 ## 性能复现
 

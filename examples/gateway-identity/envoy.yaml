@@ -1,0 +1,89 @@
+static_resources:
+  listeners:
+  - name: gateway_identity
+    address:
+      socket_address: { address: 127.0.0.1, port_value: 19005 }
+    listener_filters:
+    - name: envoy.filters.listener.tls_inspector
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector
+    filter_chains:
+    - filter_chain_match:
+        transport_protocol: tls
+        application_protocols: [h2]
+      transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+          require_client_certificate: true
+          disable_stateless_session_resumption: true
+          disable_stateful_session_resumption: true
+          common_tls_context:
+            tls_params:
+              tls_minimum_protocol_version: TLSv1_3
+              tls_maximum_protocol_version: TLSv1_3
+            alpn_protocols: [h2]
+            tls_certificates:
+            - certificate_chain: { filename: authz-chain.pem }
+              private_key: { filename: authz-key.pem }
+            validation_context:
+              trusted_ca: { filename: gateway-ca.pem }
+              crl: { filename: gateway-crl.pem }
+              only_verify_leaf_cert_crl: true
+              match_typed_subject_alt_names:
+              - san_type: URI
+                matcher: { exact: "spiffe://example.test/gateway/orders" }
+      filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: gateway_identity
+          codec_type: HTTP2
+          http2_protocol_options: {}
+          normalize_path: false
+          path_with_escaped_slashes_action: REJECT_REQUEST
+          route_config:
+            name: authorization_methods
+            virtual_hosts:
+            - name: authz
+              domains: ["*"]
+              routes:
+              - match:
+                  prefix: "/"
+                  headers:
+                  - name: ":method"
+                    string_match: { exact: POST }
+                  - name: ":path"
+                    string_match:
+                      safe_regex:
+                        regex: '/(envoy\.service\.auth\.v3\.Authorization/Check|grpc\.health\.v1\.Health/Check)'
+                route: { cluster: authz_loopback }
+              - match:
+                  prefix: "/"
+                  headers:
+                  - name: ":method"
+                    string_match: { exact: POST }
+                  - name: ":path"
+                    string_match: { exact: "/grpc.health.v1.Health/Watch" }
+                route: { cluster: authz_loopback, timeout: 0s, idle_timeout: 0s }
+              - match: { prefix: "/" }
+                direct_response: { status: 404 }
+          http_filters:
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+  - name: authz_loopback
+    type: STATIC
+    connect_timeout: 1s
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config: { http2_protocol_options: {} }
+    load_assignment:
+      cluster_name: authz_loopback
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address: { address: 127.0.0.1, port_value: 19001 }
