@@ -41,3 +41,44 @@ async test "snapshot control handles CRLF, the byte limit and partial input at E
   assert_eq(acks, [true, false, true, false, false, true])
   assert_eq(installs_seen, [1, 1, 2, 2, 2, 3])
 }
+
+///|
+test "the control channel requires a canonical UInt64 revision and a complete snapshot" {
+  let live = @transport.new_versioned_server(
+    compile_reader_service(b"empty"),
+    revision=5UL,
+  )
+  for
+    line in [
+      b"", b" empty", b"6", b"06 empty", b"+6 empty", b"-1 empty", b"0x6 empty",
+      b"1_0 empty", b"6\tempty", b"6  empty", b"6 empty ", b"18446744073709551616 empty",
+      b"184467440737095516160 empty", b"\xff empty", b"6 acme=alice,other=unknown",
+    ] {
+    assert_eq(apply_versioned_snapshot(live, line[:]), "rejected 5")
+  }
+  assert_eq(apply_versioned_snapshot(live, b"0 empty"), "stale 5")
+  assert_eq(apply_versioned_snapshot(live, b"5 acme=alice"), "current 5")
+  assert_eq(apply_versioned_snapshot(live, b"6 acme=alice"), "applied 6")
+}
+
+///|
+async test "the version prefix counts toward the line limit and partial EOF never installs" {
+  let live = @transport.new_versioned_server(
+    compile_reader_service(b"empty"),
+    revision=0UL,
+  )
+  let tenant = Bytes::make(max_snapshot_bytes - 8, b'a')
+  let input = @io.MemoryReader() <| writer => {
+    writer.write(b"1 " + tenant + b"=alice\r\n")
+    writer.write(b"2 " + tenant + b"a=alice\n")
+    writer.write(b"2 emp")
+    writer.write(b"ty\n3 acme=alice")
+  }
+  defer input.close()
+  let replies : Array[String] = []
+  read_snapshot_lines(input, line => {
+    replies.push(apply_versioned_snapshot(live, line))
+  })
+  assert_eq(replies, ["applied 1", "rejected 1", "applied 2"])
+  assert_eq(live.current_revision(), 2UL)
+}

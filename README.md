@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.12` 源码还支持异步策略、策略热更新、路由权限、就绪探测、Bearer 凭据处理和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户和角色，或路由要求的 OAuth 权限来授权。使用 rc.12 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.12` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.13` 源码还支持异步策略、按版本热更新、路由权限、就绪探测、Bearer 凭据处理和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户和角色，或路由要求的 OAuth 权限来授权。使用 rc.13 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.13` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -288,7 +288,7 @@ async fn serve_order_policies(
 
 异步策略使用 `new_reloadable_async_server`。每个请求通过准入检查时读取一次当前服务。替换后，后续请求使用新策略和新身份头配置，正在等待权限查询的请求仍按原服务生成响应。每一版的 `identity_headers` 都应包含上游信任的全部身份头，以便 SDK 在放行时覆盖或删除这些头。需要隔离两个版本的业务数据时，让每个回调持有独立的只读快照。[传输接口](transport/pkg.generated.mbti)
 
-超时、并发名额及可选的 `readiness` 属于服务器，多次替换共用这些设置。若并发准备多份配置，订阅方应按版本顺序安装。多副本部署需要向每个实例分发更新。
+超时、并发名额及可选的 `readiness` 属于服务器，多次替换共用这些设置。多副本部署需要向每个实例分发更新。
 
 运行 `moon run examples/server --target native -- reload`。示例启动时拒绝所有订单读取。在该进程的标准输入中逐行输入以下内容，每行是一份完整的权限表。
 
@@ -300,6 +300,38 @@ empty
 
 第一行让 Alice 读取 Acme 的订单，让 Bob 读取 Other 的订单。第二行撤销 Alice 的权限，第三行撤销全部权限。服务在更新完成后输出 `applied`。重复租户、未知用户、语法错误或超过 1024 字节的配置行会收到 `rejected`，服务继续使用原表。行以 LF 或 CRLF 结束，关闭标准输入会停止示例。配置输入由本机监督进程持有。[订单示例](examples/server/reload.mbt)
 
+### 防止迟到的更新恢复已撤销的权限
+
+若配置订阅会重试或乱序投递，用 `new_versioned_server(initial, revision=...)` 或 `new_versioned_async_server` 启动服务。由可信配置源为每份完整策略分配严格递增的 `UInt64` 版本号。订阅方准备好策略后调用 `replace_if_newer`，通过 `current_revision()` 查询当前版本。
+
+```moonbit
+fn install_order_snapshot(
+  live : @transport.VersionedServer[@authz.Service],
+  revision : UInt64,
+  data : Bytes,
+  build : (Bytes) -> @authz.Service raise,
+) -> @transport.PolicyUpdate raise {
+  let next = build(data)
+  live.replace_if_newer(next, revision~)
+}
+```
+
+| 提交版本 | 返回值 | 对当前策略的影响 |
+|---|---|---|
+| 高于当前版本 | `Applied` | 安装新策略并更新版本号，后续请求立即使用新策略。 |
+| 等于当前版本 | `AlreadyCurrent` | 保留首次安装的内容。同版本的内容即使不同也会被忽略。 |
+| 低于当前版本 | `Stale` | 保留当前策略和版本号。 |
+
+运行 `moon run examples/server --target native -- reload-versioned`，依次在标准输入中提交以下三行。版本 10 授予 Alice 权限，版本 12 撤销权限。迟到的版本 11 会收到 `stale 12`，Alice 再次读取同一订单仍会收到 403。
+
+```text
+10 acme=alice
+12 empty
+11 acme=alice
+```
+
+示例要求版本号使用无前导零的十进制写法，版本号、分隔空格和权限表合计最多 1024 字节。无效配置会返回 `rejected` 和当前版本号，修正后可以重试同一候选版本。需要恢复历史策略时，用更高版本号重新发布那份内容。版本顺序在单个运行中的服务器实例内生效。重启后若要继续拦截旧消息，部署方需同时恢复已保存的策略及其对应版本号，再接收订阅更新。示例每次从版本 0 和空权限表启动。[版本化订单示例](examples/server/versioned.mbt)
+
 ## 运行订单示例
 
 ```sh
@@ -309,7 +341,7 @@ moon build --target native --release examples/server
 python3 verification/run.py
 ```
 
-最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`tenant`、`async`、`route`、`readiness`、`bearer`、`mtls`、`principal`、`jwt`、`scopes`、`roles`、`reload` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19005，以及一个随机分配的回环管理端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
+最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`tenant`、`async`、`route`、`readiness`、`bearer`、`mtls`、`principal`、`jwt`、`scopes`、`roles`、`reload`、`reload-versioned` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19005，以及一个随机分配的回环管理端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
 
 `route` 验收使用 `Host: orders.example.test`，会在调整网关配置后重复发送同一请求。`readiness` 验收则启动两个鉴权实例，检查网关识别的健康实例数，以及第一个实例停止接流、退出后订单请求能否到达上游。单独运行 `moon run examples/server --target native -- readiness` 后，在标准输入逐行输入 `ready`、`drain`、`ready` 即可切换状态，关闭输入后进程退出。可在 `readiness` 后传入第二个实例的端口。[就绪控制示例](examples/server/readiness.mbt) · [就绪探测验收结果](verification/readiness-results.json)
 
@@ -340,6 +372,8 @@ rc.10 通过了 117 个场景。新增 19 个 OAuth 权限场景中，5 个请�
 rc.11 通过了 133 个场景。新增 16 个角色授权场景中，3 个获准请求向上游传递了确认的身份，并移除了原始凭据。12 个请求因角色、主体或租户不符合要求返回 403，1 个请求因签名错误返回 401。这 13 个请求均未到达上游。[rc.11 联调结果](verification/jwt-roles-results.json)
 
 rc.12 通过了 150 个场景。新增 17 个热更新场景使用同一进程和同一网关。租户读者从 Alice 改为 Bob 后，Alice 的下一次读取返回 403，Bob 获准读取同一订单。4 次无效更新均保留了上一次生效的权限表。关闭示例后网关返回 503，上游收到的请求数没有增加。[rc.12 联调结果](verification/policy-reload-results.json)
+
+rc.13 通过了 163 个场景。新增 13 个版本更新场景中，版本 2 撤权后，迟到的版本 1 和内容冲突的版本 2 均未恢复 Alice 的权限。版本 3 的无效快照被拒绝，修正后以同一版本重新提交成功。8 个被拒绝的订单请求均未到达上游。[rc.13 联调结果](verification/versioned-policy-results.json)
 
 ## 性能复现
 

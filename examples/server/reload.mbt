@@ -38,10 +38,9 @@ fn compile_reader_service(line : BytesView) -> @authz.Service raise {
 }
 
 ///|
-async fn read_snapshots(
+async fn read_snapshot_lines(
   input : &@io.Reader,
-  install : (@authz.Service) -> Unit,
-  acknowledge : async (Bool) -> Unit,
+  process : async (BytesView) -> Unit,
 ) -> Unit {
   let line : Array[Byte] = []
   while input.read_some(max_len=256) is Some(chunk) {
@@ -49,13 +48,7 @@ async fn read_snapshots(
       if byte == b'\n' {
         let raw = Bytes::from_array(line)
         let content = raw.strip_suffix(b"\r").unwrap_or(raw[:])
-        let candidate = Some(compile_reader_service(content)) catch {
-          _ => None
-        }
-        if candidate is Some(service) {
-          install(service)
-        }
-        acknowledge(candidate is Some(_))
+        process(content)
         line.clear()
       } else if line.length() < max_snapshot_bytes + 2 {
         // One extra byte admits CRLF, the second marks an overlong line.
@@ -63,6 +56,21 @@ async fn read_snapshots(
       }
     }
   }
+}
+
+///|
+async fn read_snapshots(
+  input : &@io.Reader,
+  install : (@authz.Service) -> Unit,
+  acknowledge : async (Bool) -> Unit,
+) -> Unit {
+  read_snapshot_lines(input, line => {
+    let candidate = Some(compile_reader_service(line)) catch { _ => None }
+    if candidate is Some(service) {
+      install(service)
+    }
+    acknowledge(candidate is Some(_))
+  })
 }
 
 ///|

@@ -877,14 +877,20 @@ def verify_jwt_roles(args, directory, upstream, envoy, key, valid):
     return cases
 
 
-def wait_reload_ack(process, output, expected):
+def is_reload_ack(line):
+    return line.partition(b" ")[0] in (b"applied", b"rejected", b"current", b"stale")
+
+
+def send_reload_update(process, output, data, expected):
+    process.stdin.write(data)
+    process.stdin.flush()
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         position = output.tell()
         line = output.readline()
         if line.endswith(b"\n"):
-            reply = line.rstrip(b"\r\n")
-            if reply in (b"applied", b"rejected"):
+            reply = line[:-2] if line.endswith(b"\r\n") else line[:-1]
+            if is_reload_ack(reply):
                 if reply != expected:
                     raise AssertionError(f"reload: expected {expected!r}, received {reply!r}")
                 return reply.decode("ascii")
@@ -919,9 +925,7 @@ def verify_reload(args, tmp, upstream, envoy):
         output = processes.enter_context(service_log.open("rb"))
 
         def update(data, expected):
-            service.stdin.write(data)
-            service.stdin.flush()
-            reply = wait_reload_ack(service, output, expected)
+            reply = send_reload_update(service, output, data, expected)
             acknowledgements.append(reply.encode("ascii"))
             return reply
 
@@ -962,9 +966,80 @@ def verify_reload(args, tmp, upstream, envoy):
             raise AssertionError("reload service failed to stop on EOF")
         check("gateway fails closed after reload service EOF", 503, alice)
 
-    actual = [line for line in service_log.read_bytes().splitlines() if line in (b"applied", b"rejected")]
+    actual = [line for line in service_log.read_bytes().splitlines() if is_reload_ack(line)]
     if actual != acknowledgements:
         raise AssertionError("reload service did not emit exactly one acknowledgement per complete line")
+    return cases
+
+
+def verify_versioned_reload(args, tmp, upstream, envoy):
+    service_log = tmp / "versioned-authz.log"
+    cases = []
+    acknowledgements = []
+    pending = []
+    alice = {**HEADERS, "x-authenticated-user": "forged"}
+
+    with ExitStack() as processes:
+        service = processes.enter_context(running([str(args.server), "reload-versioned"], service_log,
+                                                  19001, stdin=subprocess.PIPE))
+        processes.enter_context(running(envoy + [str(CONFIG)], tmp / "versioned-envoy.log", 19000))
+        output = processes.enter_context(service_log.open("rb"))
+
+        def send(command, expected):
+            data = (command + "\n").encode("ascii")
+            reply = send_reload_update(service, output, data, expected.encode("ascii"))
+            acknowledgements.append(reply.encode("ascii"))
+            pending.append(reply)
+
+        def check(name, status):
+            case = verify_request(upstream, name, status, headers=alice,
+                                  user="alice" if status == 200 else None,
+                                  upstream_authorization=False if status == 200 else None)
+            case["snapshot_acks"] = pending.copy()
+            pending.clear()
+            cases.append(case)
+
+        send("0 acme=alice", "current 0")
+        check("bootstrap revision zero grants no access", 403)
+        send("1 acme=alice", "applied 1")
+        check("higher revision grants tenant access", 200)
+        send("2 empty", "applied 2")
+        check("versioned empty snapshot revokes access", 403)
+        send("1 acme=alice", "stale 2")
+        check("late previous grant cannot undo revocation", 403)
+        send("2 empty", "current 2")
+        send("2 acme=alice", "current 2")
+        check("same revision cannot replace revoked policy", 403)
+
+        send("03 acme=alice", "rejected 2")
+        send("3 acme=unknown", "rejected 2")
+        check("rejected revision leaves the active policy intact", 403)
+        send("3 acme=alice", "applied 3")
+        check("corrected higher revision restores the earlier grant", 200)
+
+        # Count the version prefix as part of the 1024-byte control line.
+        # The following revisions collide if held in a binary64 number.
+        prefix, suffix = "9007199254740992 ", "=bob"
+        tenant = "t" * (1024 - len(prefix) - len(suffix))
+        send(prefix + "t" + tenant + suffix, "rejected 3")
+        check("overlong versioned line preserves current grant", 200)
+        send(prefix + tenant + suffix, "applied 9007199254740992")
+        check("1024-byte versioned snapshot revokes old grant", 403)
+        send("9007199254740993 acme=alice", "applied 9007199254740993")
+        check("adjacent revision above binary64 precision restores access", 200)
+        send("9007199254740992 empty", "stale 9007199254740993")
+        check("preceding large revision cannot revoke a current grant", 200)
+        send("18446744073709551615 empty", "applied 18446744073709551615")
+        check("maximum unsigned revision revokes access", 403)
+        send("18446744073709551616 acme=alice", "rejected 18446744073709551615")
+        check("overflow cannot wrap or replace maximum revision", 403)
+        service.stdin.close()
+        if service.wait(timeout=5) != 0:
+            raise AssertionError("versioned reload service failed to stop on EOF")
+
+    actual = [line for line in service_log.read_bytes().splitlines() if is_reload_ack(line)]
+    if actual != acknowledgements:
+        raise AssertionError("versioned reload service emitted unexpected acknowledgements")
     return cases
 
 
@@ -1085,6 +1160,7 @@ def verify(args, tmp, upstream):
     cases.extend(verify_oauth_scopes(args, jwt_directory, upstream, envoy, key, valid))
     cases.extend(verify_jwt_roles(args, jwt_directory, upstream, envoy, key, valid))
     cases.extend(verify_reload(args, tmp, upstream, envoy))
+    cases.extend(verify_versioned_reload(args, tmp, upstream, envoy))
     if args.samples:
         config = yaml.safe_load(CONFIG.read_text())
         manager = http_manager(config)

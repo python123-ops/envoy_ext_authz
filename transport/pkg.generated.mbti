@@ -19,6 +19,10 @@ pub fn new_reloadable_server(@envoy_ext_authz.Service, readiness? : Readiness) -
 
 pub fn new_server(@envoy_ext_authz.Service) -> @net.GrpcServer
 
+pub fn new_versioned_async_server(@envoy_ext_authz.AsyncService, revision~ : UInt64, readiness? : Readiness, policy_timeout_ms? : Int32, max_in_flight? : Int32) -> VersionedServer[@envoy_ext_authz.AsyncService] raise AsyncServerConfigError
+
+pub fn new_versioned_server(@envoy_ext_authz.Service, revision~ : UInt64, readiness? : Readiness) -> VersionedServer[@envoy_ext_authz.Service]
+
 pub async fn serve(@envoy_ext_authz.Service, host? : String, port? : Int32) -> Unit
 
 // Errors
@@ -37,6 +41,13 @@ pub(all) suberror MutualTlsError {
 }
 
 // Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum PolicyUpdate {
+  Applied
+  AlreadyCurrent
+  Stale
+}
+
 pub struct Readiness {
   // private fields
 }
@@ -50,6 +61,13 @@ pub struct ReloadableServer[T] {
   // private fields
 }
 pub fn[T] ReloadableServer::replace_service(Self[T], T) -> Unit
+
+pub struct VersionedServer[T] {
+  server : @net.GrpcServer
+  // private fields
+}
+pub fn[T] VersionedServer::current_revision(Self[T]) -> UInt64
+pub fn[T] VersionedServer::replace_if_newer(Self[T], T, revision~ : UInt64) -> PolicyUpdate
 
 // Type aliases
 
