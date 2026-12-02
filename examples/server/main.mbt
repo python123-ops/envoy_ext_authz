@@ -180,6 +180,27 @@ async fn main {
         allowed_headers=[],
         identity_headers~,
       ).without_upstream_authorization()
+    [_, "order-access"] =>
+      @authz.Service::with_jwt_fields(
+        (request, _, fields) => {
+          guard fields.boolean("orders_enabled") == Some(true) &&
+            jwt_order_user(
+              request,
+              fields.string("sub"),
+              fields.string("tenant"),
+            )
+            is Some(user) else {
+            return Deny(403)
+          }
+          Allow([("x-authenticated-user", user)])
+        },
+        payload_key="orders",
+        string_claims=["sub", "tenant"],
+        string_list_claims=[],
+        bool_claims=["orders_enabled"],
+        allowed_headers=[],
+        identity_headers~,
+      ).without_upstream_authorization()
     [_, "roles"] =>
       @authz.Service::with_jwt_fields(
         role_order_policy,
@@ -191,7 +212,7 @@ async fn main {
       ).without_upstream_authorization()
     _ =>
       fail(
-        "Usage: server simple | trace | bearer | problems | credentials | tenant | async | route | principal | jwt | scopes | roles | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
+        "Usage: server simple | trace | bearer | problems | credentials | tenant | async | route | principal | jwt | scopes | roles | order-access | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
       )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)

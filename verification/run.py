@@ -867,13 +867,10 @@ def verify_oauth_scopes(args, directory, upstream, envoy, key, valid):
     return cases
 
 
-def verify_jwt_roles(args, directory, upstream, envoy, key, valid):
+@contextmanager
+def signed_claim_checks(args, directory, upstream, envoy, key, mode, cases):
     config, _, _ = jwt_gateway_config()
-    log = directory / "roles-envoy.log"
-    role = "orders-reader"
-    reader = {**valid, "roles": [role]}
-    forged = {"roles": role, "x-jwt-roles": '["orders-reader"]', "x-roles": role}
-    cases = []
+    log = directory / f"{mode}-envoy.log"
     denials = {}
 
     def check(name, status, claims, *, path=ORDER, user=None, headers=None, corrupt_signature=False):
@@ -885,32 +882,56 @@ def verify_jwt_roles(args, directory, upstream, envoy, key, valid):
         if status != 200:
             denials[index] = "jwt_authn_access_denied" if corrupt_signature else "ext_authz_denied"
 
-    with running([str(args.server), "roles"], directory / "roles-authz.log", 19001):
+    with running([str(args.server), mode], directory / f"{mode}-authz.log", 19001):
         with run_jwt_gateway(config, directory, envoy, log):
-            check("signed JWT role grants order access", 200, reader, user="alice")
-            check("second tenant finds exact role after unrelated entries", 200,
-                  {**reader, "sub": "bob", "tenant": "other", "roles": ["viewer", role]},
-                  path="/tenants/other/orders/2", user="bob")
-            check("HTTP role headers cannot supply a missing JWT role", 403, valid, headers=forged)
-            for name, roles in [
-                ("empty role array", []),
-                ("scalar role string", role),
-                ("mixed array with exact role before number", [role, 7]),
-                ("mixed array with exact role after boolean", [False, role]),
-                ("nested role array", [[role]]),
-                ("case-mismatched role", ["Orders-Reader"]),
-                ("role with a longer matching prefix", [role + "-admin"]),
-                ("space-separated roles in one element", ["viewer " + role]),
-            ]:
-                check(name + " is denied", 403, {**valid, "roles": roles})
-            check("nested claim cannot supply a top-level role", 403,
-                  {**valid, "realm_access": {"roles": [role]}})
-            check("signed role cannot cross tenants", 403, reader, path="/tenants/other/orders/2")
-            check("signed role cannot authorize an unknown subject", 403, {**reader, "sub": "unknown"})
-            check("invalid JWT signature cannot grant a role", 401, reader, headers=forged,
-                  corrupt_signature=True)
-            check("role authorizes after rejected requests", 200, reader, user="alice")
+            yield check
     record_envoy_denials([log], cases, denials)
+
+
+def verify_jwt_roles(args, directory, upstream, envoy, key, valid):
+    role = "orders-reader"
+    reader = {**valid, "roles": [role]}
+    forged = {"roles": role, "x-jwt-roles": '["orders-reader"]', "x-roles": role}
+    cases = []
+    with signed_claim_checks(args, directory, upstream, envoy, key, "roles", cases) as check:
+        check("signed JWT role grants order access", 200, reader, user="alice")
+        check("second tenant finds exact role after unrelated entries", 200,
+              {**reader, "sub": "bob", "tenant": "other", "roles": ["viewer", role]},
+              path="/tenants/other/orders/2", user="bob")
+        check("HTTP role headers cannot supply a missing JWT role", 403, valid, headers=forged)
+        for name, roles in [
+            ("empty role array", []),
+            ("scalar role string", role),
+            ("mixed array with exact role before number", [role, 7]),
+            ("mixed array with exact role after boolean", [False, role]),
+            ("nested role array", [[role]]),
+            ("case-mismatched role", ["Orders-Reader"]),
+            ("role with a longer matching prefix", [role + "-admin"]),
+            ("space-separated roles in one element", ["viewer " + role]),
+        ]:
+            check(name + " is denied", 403, {**valid, "roles": roles})
+        check("nested claim cannot supply a top-level role", 403,
+              {**valid, "realm_access": {"roles": [role]}})
+        check("signed role cannot cross tenants", 403, reader, path="/tenants/other/orders/2")
+        check("signed role cannot authorize an unknown subject", 403, {**reader, "sub": "unknown"})
+        check("invalid JWT signature cannot grant a role", 401, reader, headers=forged,
+              corrupt_signature=True)
+        check("role authorizes after rejected requests", 200, reader, user="alice")
+    return cases
+
+
+def verify_jwt_booleans(args, directory, upstream, envoy, key, valid):
+    cases = []
+    enabled = {**valid, "orders_enabled": True}
+    with signed_claim_checks(args, directory, upstream, envoy, key, "order-access", cases) as check:
+        check("signed boolean enables tenant order access", 200, enabled, user="alice")
+        for name, value in (("false", False), ("string", "true"), ("number", 1),
+                            ("null", None), ("array", [True]), ("object", {"enabled": True})):
+            check(f"order access rejects {name} claim", 403, {**valid, "orders_enabled": value})
+        check("order access requires a signed top-level flag", 403, valid,
+              headers={"x-orders-enabled": "true"})
+        check("enabled order access remains tenant scoped", 403, enabled, path="/tenants/other/orders/2")
+        check("order access requires a verified signature", 401, enabled, corrupt_signature=True)
     return cases
 
 
@@ -1585,6 +1606,7 @@ def verify(args, tmp, upstream):
     cases.extend(verify_credentials(args, tmp, envoy))
     cases.extend(verify_problem_details(args, tmp, upstream, envoy))
     cases.extend(verify_trace_context(args, tmp, upstream, envoy))
+    cases.extend(verify_jwt_booleans(args, jwt_directory, upstream, envoy, key, valid))
     if args.samples:
         config = yaml.safe_load(CONFIG.read_text())
         manager = http_manager(config)

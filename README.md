@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.19` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户和角色，或路由要求的 OAuth 权限来授权。使用 rc.19 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.19` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.20` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.20 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.20` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -140,7 +140,7 @@ fn jwt_order_service(
 
 ### 从 JWT 角色数组授权
 
-签发方可以用 `"roles": ["billing-viewer", "orders-reader"]` 表示一个用户拥有多个角色。用 `Service::with_jwt_fields` 或 `AsyncService::with_jwt_fields` 注册策略，将 `sub`、`tenant` 列在 `string_claims`，将 `roles` 列在 `string_list_claims`。策略的第三个参数是 `JwtFields`，可以按名称读取已选字段。两个选择列表合计至少需要一个名称，每个名称只能出现一次。
+签发方可以用 `"roles": ["billing-viewer", "orders-reader"]` 表示一个用户拥有多个角色。用 `Service::with_jwt_fields` 或 `AsyncService::with_jwt_fields` 注册策略，将 `sub`、`tenant` 列在 `string_claims`，将 `roles` 列在 `string_list_claims`。策略的第三个参数是 `JwtFields`，可以按名称读取已选字段。各类型合计至少需要一个名称，每个名称只能出现一次。
 
 ```moonbit
 fn has_order_reader(fields : @authz.JwtFields) -> Bool {
@@ -152,6 +152,18 @@ fn has_order_reader(fields : @authz.JwtFields) -> Bool {
 `string_list` 保留数组顺序和重复项。空数组返回 `Some([])`。字段缺失、值为单个字符串或数组中含有任何非字符串成员时，返回 `None`。策略可以精确匹配某一项。上例会拒绝 `"orders-reader"`、`["Orders-Reader"]` 和 `["orders-reader", 7]`。
 
 沿用前面的 JWT 网关配置，运行 `moon run examples/server --target native -- roles`。读取 `GET /tenants/acme/orders/1` 需要已识别的主体、`tenant=acme` 和 `orders-reader` 角色。示例从验签后的载荷取这三个值，放行时给上游写入确认的用户身份并移除原始凭据。[启动配置](examples/server/main.mbt) · [订单策略](examples/server/policy.mbt)
+
+### 用 JWT 布尔声明控制订单读取
+
+如果签发方用 `"orders_enabled": true` 表示账户已开通订单读取权限，在 `with_jwt_fields` 中加入 `bool_claims=["orders_enabled"]`。同步和异步策略都可以通过 `JwtFields::boolean` 区分三个结果：`Some(true)`、`Some(false)` 和 `None`。字段缺失或 JSON 类型不符会返回 `None`，包括字符串 `"true"` 和数字 `1`。字段名按顶层键精确匹配。[Protobuf Value 类型](https://protobuf.dev/reference/protobuf/google.protobuf/#value)
+
+```moonbit
+fn orders_enabled(fields : @authz.JwtFields) -> Bool {
+  fields.boolean("orders_enabled") == Some(true)
+}
+```
+
+沿用 JWT 验签和元数据转发配置，运行 `moon run examples/server --target native -- order-access`。策略从已验签的令牌读取账户开关、主体和租户。开关为真且用户有权读取目标租户订单时，网关向上游传递已确认的身份并移除原始凭据。[订单服务](examples/server/main.mbt) · [JWT 过滤器配置](examples/jwt-claims/jwt-authn.yaml)
 
 ### 检查路由要求的 OAuth 权限
 
@@ -453,7 +465,7 @@ moon build --target native --release examples/server
 python3 verification/run.py
 ```
 
-最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`trace`、`tenant`、`async`、`route`、`readiness`、`bearer`、`problems`、`credentials`、`mtls`、`principal`、`jwt`、`scopes`、`roles`、`reload`、`reload-versioned`、`reload-checkpoint`、`metrics` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19006，以及为管理接口和凭据验收上游随机分配的回环端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
+最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`trace`、`tenant`、`async`、`route`、`readiness`、`bearer`、`problems`、`credentials`、`mtls`、`principal`、`jwt`、`scopes`、`roles`、`order-access`、`reload`、`reload-versioned`、`reload-checkpoint`、`metrics` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19006，以及为管理接口和凭据验收上游随机分配的回环端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
 
 `route` 验收使用 `Host: orders.example.test`，会在调整网关配置后重复发送同一请求。`readiness` 验收则启动两个鉴权实例，检查网关识别的健康实例数，以及第一个实例停止接流、退出后订单请求能否到达上游。单独运行 `moon run examples/server --target native -- readiness` 后，在标准输入逐行输入 `ready`、`drain`、`ready` 即可切换状态，关闭输入后进程退出。可在 `readiness` 后传入第二个实例的端口。[就绪控制示例](examples/server/readiness.mbt) · [就绪探测验收结果](verification/readiness-results.json)
 
@@ -498,6 +510,8 @@ rc.17 通过了 191 个场景。启用结构化拒绝响应后，GET 请求的 4
 rc.18 在 Envoy 1.40.2 上通过了 197 个场景。新增的 6 项检查覆盖订单响应和追踪日志。5 次请求中，有效追踪标识对应的 200、403 和 401 各产生一条日志；合法用户在标识缺失或格式错误时仍能读取订单。这两次请求均未写入追踪日志。[rc.18 联调结果](verification/trace-context-results.json)
 
 rc.19 在 Envoy 1.40.2 上通过了 203 个场景。新增的 6 项检查中，Alice 使用混合大小写方案名和多个分隔空格后读到了订单，上游收到身份且没有收到原始凭据。Bob 访问同一订单得到 403。另 4 项凭据校验失败均返回 401，响应各带一条 Bearer 认证提示。[rc.19 联调结果](verification/bearer-token-results.json)
+
+rc.20 在 Envoy 1.40.2 上通过了 213 个场景。新增的 10 次订单请求中，只有签名有效、开关为布尔值 `true` 且租户匹配的一次到达上游。开关为 `false`、类型错误、字段缺失或跨租户读取共得到 8 次 403；签名无效的请求由 JWT 过滤器返回 401。[rc.20 联调结果](verification/jwt-boolean-results.json)
 
 ## 性能复现
 

@@ -1,8 +1,8 @@
 ///|
-fn jwt_roles_request(roles : Bytes) -> Bytes {
+fn jwt_field_request(value : Bytes, name~ : String = "roles") -> Bytes {
   let payload = jwt_entries([
     ("sub", jwt_string_value("alice")),
-    ("roles", roles),
+    (name, value),
     ("hidden", jwt_string_value("hidden")),
   ])
   jwt_check(
@@ -83,7 +83,7 @@ async test "JWT field callbacks preserve selection, order, and empty lists" {
     (jwt_message(6, reader + jwt_message(1, b"\x20\x01")), Deny(401)),
   ]
   for (value, expected) in cases {
-    let request = jwt_roles_request(value)
+    let request = jwt_field_request(value)
     let reference = @envoy_ext_authz.Service::new(
         _ => expected,
         allowed_headers=[],
@@ -98,15 +98,19 @@ async test "JWT field callbacks preserve selection, order, and empty lists" {
 }
 
 ///|
-test "JWT field names must be unique within and between both exact selections" {
+test "JWT field names must be unique within and across typed selections" {
   for
-    (strings, lists, expected) in [
-      ([], [], None),
-      ([""], ["roles"], Some("")),
-      ([], [""], Some("")),
-      (["sub", "sub"], [], Some("sub")),
-      ([], ["roles", "roles"], Some("roles")),
-      (["sub"], ["roles", "sub"], Some("sub")),
+    (strings, lists, flags, expected) in [
+      ([], [], [], None),
+      ([], [], [""], Some("")),
+      ([], [], ["access", "access"], Some("access")),
+      (["access"], [], ["access"], Some("access")),
+      ([], ["access"], ["access"], Some("access")),
+      ([""], ["roles"], [], Some("")),
+      ([], [""], [], Some("")),
+      (["sub", "sub"], [], [], Some("sub")),
+      ([], ["roles", "roles"], [], Some("roles")),
+      (["sub"], ["roles", "sub"], [], Some("sub")),
     ] {
     let sync = try {
       ignore(
@@ -115,6 +119,7 @@ test "JWT field names must be unique within and between both exact selections" {
           payload_key="orders",
           string_claims=strings,
           string_list_claims=lists,
+          bool_claims=flags,
           allowed_headers=[],
           identity_headers=[],
         ),
@@ -130,6 +135,7 @@ test "JWT field names must be unique within and between both exact selections" {
           payload_key="orders",
           string_claims=strings,
           string_list_claims=lists,
+          bool_claims=flags,
           allowed_headers=[],
           identity_headers=[],
         ),
@@ -162,9 +168,71 @@ test "JWT field names must be unique within and between both exact selections" {
 }
 
 ///|
+async test "boolean-only JWT selection preserves false, omits other types, and survives suspension" {
+  let names = ["enabled"]
+  let mut observed : Bool? = None
+  let mut calls = 0
+  let policy = (
+    _ : @envoy_ext_authz.Request,
+    _ : @envoy_ext_authz.PolicyAttributes,
+    fields : @envoy_ext_authz.JwtFields,
+  ) => {
+    calls += 1
+    observed = fields.boolean("enabled")
+    if fields.boolean("hidden") is Some(_) ||
+      fields.string("enabled") is Some(_) {
+      return @envoy_ext_authz.Decision::Unavailable
+    }
+    Deny(403)
+  }
+  let sync = @envoy_ext_authz.Service::with_jwt_fields(
+    policy,
+    payload_key="orders",
+    string_claims=[],
+    string_list_claims=[],
+    bool_claims=names,
+    allowed_headers=[],
+    identity_headers=[],
+  )
+  let pending = @envoy_ext_authz.AsyncService::with_jwt_fields(
+    (req, attrs, fields) => {
+      @async.pause()
+      policy(req, attrs, fields)
+    },
+    payload_key="orders",
+    string_claims=[],
+    string_list_claims=[],
+    bool_claims=names,
+    allowed_headers=[],
+    identity_headers=[],
+  )
+  names[0] = "hidden"
+  for
+    (request, expected) in [
+      (jwt_field_request(b"\x20\x01", name="enabled"), Some(true)),
+      (jwt_field_request(b"\x20\x00", name="enabled"), Some(false)),
+      (jwt_field_request(jwt_string_value("true"), name="enabled"), None),
+      (jwt_field_request(b"\x20\x01", name="other"), None),
+    ] {
+    assert_eq(sync.check(request), plain_403)
+    assert_eq(observed, expected)
+    assert_eq(pending.check(request), plain_403)
+    assert_eq(observed, expected)
+  }
+  for value in [b"\x20\x02", b"\x20\x01\x20\x00", b"\x20"] {
+    let request = jwt_field_request(value, name="enabled")
+    let a = Ok(sync.check(request)) catch { e => Err(e) }
+    let b = Ok(pending.check(request)) catch { e => Err(e) }
+    assert_true(a is Err(InvalidRequest))
+    assert_true(b is Err(InvalidRequest))
+  }
+  assert_eq(calls, 8)
+}
+
+///|
 async test "malformed list elements affect only policies selecting their list type" {
   // A ListValue whose first embedded Value declares two bytes and supplies one.
-  let bad = jwt_roles_request(jwt_message(6, b"\x0a\x02x"))
+  let bad = jwt_field_request(jwt_message(6, b"\x0a\x02x"))
   let old = @envoy_ext_authz.Service::with_jwt_claims(
     (_, _, claims) => {
       if claims == { "sub": "alice" } {

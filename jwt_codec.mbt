@@ -3,12 +3,19 @@
 pub struct JwtFields {
   priv strings : Map[String, String]
   priv lists : Map[String, Array[String]]
+  priv bools : Map[String, Bool]
 }
 
 ///|
 /// Read a selected string claim, preserving an empty string.
 pub fn JwtFields::string(self : JwtFields, name : String) -> String? {
   self.strings.get(name)
+}
+
+///|
+/// Read a selected JSON boolean. Missing and differently typed claims return None.
+pub fn JwtFields::boolean(self : JwtFields, name : String) -> Bool? {
+  self.bools.get(name)
 }
 
 ///|
@@ -50,6 +57,7 @@ fn jwt_selected_entries(
 ///|
 priv enum JwtMetadataValue {
   Text(String)
+  BoolValue(UInt64)
   Object(BytesView)
   List(BytesView)
   Other
@@ -84,10 +92,7 @@ fn jwt_metadata_value(data : BytesView) -> JwtMetadataValue raise {
           Other
         }
         (3, 2) => Text(@utf8.decode(required_payload(reader.payload(wire))))
-        (4, 0) => {
-          ignore(reader.varint())
-          Other
-        }
+        (4, 0) => BoolValue(reader.varint())
         (5, 2) => Object(required_payload(reader.payload(wire)))
         (6, 2) => List(required_payload(reader.payload(wire)))
         _ => raise CodecError("wrong metadata Value wire type")
@@ -122,10 +127,9 @@ fn jwt_string_list(data : BytesView) -> Array[String]? raise {
 fn decode_jwt_fields(
   data : Bytes,
   payload_key : String,
-  string_claims : Map[String, Bool],
-  string_list_claims : Map[String, Bool],
+  selection : Map[String, JwtClaimKind],
 ) -> JwtFields raise {
-  let claims : JwtFields = { strings: Map([]), lists: Map([]), }
+  let claims : JwtFields = { strings: Map([]), lists: Map([]), bools: Map([]), }
   let attributes = nested_message(data[:], 1)
   guard optional_field(attributes, 11) is Some(metadata) else { return claims }
   let jwt_filter = "envoy.filters.http.jwt_authn"
@@ -145,13 +149,17 @@ fn decode_jwt_fields(
     return claims
   }
   guard jwt_metadata_value(payload) is Object(object) else { return claims }
-  let fields = jwt_selected_entries(object, 1, key => {
-    string_claims.contains(key) || string_list_claims.contains(key)
-  })
+  let fields = jwt_selected_entries(object, 1, key => selection.contains(key))
   for key, data in fields {
-    match jwt_metadata_value(data) {
-      Text(text) if string_claims.contains(key) => claims.strings[key] = text
-      List(data) if string_list_claims.contains(key) =>
+    match (selection[key], jwt_metadata_value(data)) {
+      (BoolClaim, BoolValue(v)) =>
+        match v {
+          0UL => claims.bools[key] = false
+          1UL => claims.bools[key] = true
+          _ => raise CodecError("invalid boolean claim value")
+        }
+      (StringClaim, Text(text)) => claims.strings[key] = text
+      (StringListClaim, List(data)) =>
         if jwt_string_list(data) is Some(items) {
           claims.lists[key] = items
         }
