@@ -127,6 +127,7 @@ pub(all) struct Request {
   headers : Map[String, String]
 }
 pub fn Request::bearer_token(Self) -> String?
+pub fn Request::cookie(Self, String) -> String?
 pub fn Request::trace_parent(Self) -> TraceParent?
 
 pub struct Service {

@@ -1344,12 +1344,31 @@ def verify_credentials(args, tmp, envoy):
             cases.append({**case, "upstream_credential_header_counts": observed,
                           "upstream_order_references": public_references})
 
-        for mode in ("simple", "credentials"):
+        for mode in ("simple", "credentials", "session"):
             with ExitStack() as processes:
                 processes.enter_context(running([str(args.server), mode], tmp / f"headers-{mode}.log", 19001))
                 processes.enter_context(running(envoy + [str(config_path)], tmp / f"headers-envoy-{mode}.log", 19000))
                 if mode == "simple":
                     allowed("simple control forwards all four credential headers", headers, 1, [marker])
+                    continue
+                if mode == "session":
+                    allowed("session cookie authenticates and credentials are consumed", {
+                        **HEADERS, "Cookie": "theme=light; orders_session=alice-session",
+                        "x-authenticated-user": "other", "X-Order-Reference": marker,
+                    }, 0, [marker])
+                    for label, cookie, status in (
+                        ("missing session", None, 401),
+                        ("empty session", "orders_session=", 401),
+                        ("ambiguous session", "orders_session=alice-session; orders_session=bob-session", 401),
+                        ("malformed cookie pair", "orders_session=alice-session; theme", 401),
+                        ("different cookie name case", "Orders_Session=alice-session", 401),
+                        ("literal quoted session", 'orders_session="alice-session"', 401),
+                        ("session without order permission", "orders_session=bob-session", 403),
+                    ):
+                        fields = dict(HEADERS)
+                        if cookie is not None:
+                            fields["Cookie"] = cookie
+                        cases.append(verify_request(upstream, label, status, headers=fields))
                     continue
                 allowed("API key policy removes all four credentials and retains order reference", headers, 0, [marker])
                 allowed("API key alone authenticates and is consumed", {"X-Api-Key": "alice-demo"}, 0, [])

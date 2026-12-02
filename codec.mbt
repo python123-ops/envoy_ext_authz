@@ -101,7 +101,7 @@ fn nested_message(data : BytesView, number : Int32) -> BytesView raise {
 }
 
 ///|
-fn http_token(text : String) -> Bool {
+fn http_token(text : StringView) -> Bool {
   !text.is_empty() &&
   text
   .iter()
@@ -154,7 +154,7 @@ fn codec_read_header(
   }
   let name = @utf8.decode(key_bytes)
   let valid = if name.has_prefix(":") {
-    http_token(name[1:].to_owned())
+    http_token(name[1:])
   } else {
     http_token(name)
   }

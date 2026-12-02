@@ -139,6 +139,19 @@ async fn main {
         detail="This account cannot read the requested order.",
       )
       .without_upstream_authorization()
+    [_, "session"] =>
+      @authz.Service::new(
+        request => {
+          let user = match request.cookie("orders_session") {
+            Some("alice-session") => Some("alice")
+            Some("bob-session") => Some("bob")
+            _ => None
+          }
+          read_demo_order(request, user)
+        },
+        allowed_headers=["cookie"],
+        identity_headers~,
+      ).without_upstream_credentials(["cookie", "authorization"])
     [_, "credentials"] =>
       @authz.Service::new(
         api_key_policy,
@@ -222,7 +235,7 @@ async fn main {
       ).without_upstream_authorization()
     _ =>
       fail(
-        "Usage: server simple | trace | bearer | problems | credentials | tenant | async | route | principal | jwt | scopes | scope-array | roles | order-access | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
+        "Usage: server simple | trace | bearer | problems | session | credentials | tenant | async | route | principal | jwt | scopes | scope-array | roles | order-access | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
       )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)
