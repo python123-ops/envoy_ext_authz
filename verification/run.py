@@ -1514,6 +1514,20 @@ def verify(args, tmp, upstream):
                                        headers={**HEADERS, "x-authenticated-user": "other"}, user="alice",
                                        challenges=[], upstream_authorization=False),
                     ])
+                    for name, value, status in (
+                        ("mixed-case bearer scheme with extra spaces", "bEaReR   alice-demo", 200),
+                        ("lowercase bearer for another reader", "bearer bob-demo", 403),
+                        ("token verification preserves case", "Bearer ALICE-demo", 401),
+                        ("unrecognized padded bearer token", "Bearer abc+/==", 401),
+                        ("internal token whitespace", "Bearer alice demo", 401),
+                        ("unsupported authentication scheme", "Basic alice-demo", 401),
+                    ):
+                        cases.append(verify_request(
+                            upstream, name, status, headers={"Authorization": value},
+                            challenges=challenge if status == 401 else [],
+                            user="alice" if status == 200 else None,
+                            upstream_authorization=False if status == 200 else None,
+                        ))
                     authz.terminate()
                     authz.wait(4)
                     cases.append(verify_request(upstream, "bearer service failure without challenge",

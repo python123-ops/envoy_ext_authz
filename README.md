@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.18` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户和角色，或路由要求的 OAuth 权限来授权。使用 rc.18 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.18` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.19` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户和角色，或路由要求的 OAuth 权限来授权。使用 rc.19 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.19` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -56,6 +56,18 @@ fn protect_orders(service : @authz.Service) -> @authz.Service raise @authz.Beare
 
 - `with_bearer_challenge("orders")` 让 `Deny(401)` 携带一条 `WWW-Authenticate: Bearer realm="orders"`。权限不足的 403 和鉴权服务故障沿用各自的响应。`realm` 接受 1–128 个可打印 ASCII 字符，SDK 会转义双引号和反斜杠。重复设置时以后一个值为准。[RFC 6750 §3](https://datatracker.ietf.org/doc/html/rfc6750#section-3)
 - `without_upstream_authorization()` 让 Envoy 在放行时移除整个 `Authorization` 请求头，适用于上游只消费 `x-authenticated-user` 等已验证身份的部署。仍需原始凭据的上游可以只启用前一项。两个方法均返回新的服务配置，`AsyncService` 提供相同的方法。[Envoy 响应字段](https://www.envoyproxy.io/docs/envoy/latest/api-v3/service/auth/v3/external_auth.proto#envoy-v3-api-field-service-auth-v3-okhttpresponse-headers-to-remove) · [Bearer 验收结果](verification/bearer-results.json)
+
+### 从请求中提取 Bearer 令牌
+
+在 `allowed_headers` 中选择 `authorization` 后，同步和异步策略都可以用 `request.bearer_token()` 提取令牌。它接受大小写混合的 Bearer 方案名和一个或多个 ASCII 空格，保留令牌的大小写与末尾的 `=`。字段缺失、使用其他认证方案或值不符合语法时返回 `None`。SDK 只从所选请求头读取令牌。[RFC 6750 §2.1](https://datatracker.ietf.org/doc/html/rfc6750#section-2.1) · [HTTP 认证方案名称](https://datatracker.ietf.org/doc/html/rfc9110#section-11.1)
+
+```moonbit
+fn bearer_subject(request : @authz.Request, verify : (String) -> String?) -> String? {
+  request.bearer_token().bind(verify)
+}
+```
+
+将项目现有的令牌验证函数传给 `verify`。订单示例用验证得到的用户判断访问权限，凭据缺失或验证失败返回 401，凭据有效但当前用户无权读取订单返回 403。[订单示例](examples/server/policy.mbt)
 
 ### 向 API 客户端返回结构化的 401 和 403
 
@@ -484,6 +496,8 @@ rc.16 通过了 185 个场景。新增的 6 个场景用同一组请求头比较
 rc.17 通过了 191 个场景。启用结构化拒绝响应后，GET 请求的 401 和 403 均返回 `application/problem+json` 和 `Cache-Control: no-store`，只有 401 携带 Bearer 认证提示。HEAD 请求收到相同的 401 响应头，连接上实际发送的正文字节数为零。获准的订单请求到达上游，策略服务故障仍由网关返回 503。[rc.17 联调结果](verification/denial-problem-results.json)
 
 rc.18 在 Envoy 1.40.2 上通过了 197 个场景。新增的 6 项检查覆盖订单响应和追踪日志。5 次请求中，有效追踪标识对应的 200、403 和 401 各产生一条日志；合法用户在标识缺失或格式错误时仍能读取订单。这两次请求均未写入追踪日志。[rc.18 联调结果](verification/trace-context-results.json)
+
+rc.19 在 Envoy 1.40.2 上通过了 203 个场景。新增的 6 项检查中，Alice 使用混合大小写方案名和多个分隔空格后读到了订单，上游收到身份且没有收到原始凭据。Bob 访问同一订单得到 403。另 4 项凭据校验失败均返回 401，响应各带一条 Bearer 认证提示。[rc.19 联调结果](verification/bearer-token-results.json)
 
 ## 性能复现
 

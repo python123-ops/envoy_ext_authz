@@ -124,6 +124,7 @@ pub(all) struct Request {
   path : String
   headers : Map[String, String]
 }
+pub fn Request::bearer_token(Self) -> String?
 pub fn Request::trace_parent(Self) -> TraceParent?
 
 pub struct Service {

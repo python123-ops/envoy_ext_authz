@@ -1,9 +1,9 @@
 ///|
 // These public fixture credentials belong to the loopback demo only.
 fn demo_user(request : @authz.Request) -> String? {
-  match request.headers.get("authorization") {
-    Some("Bearer alice-demo") => Some("alice")
-    Some("Bearer bob-demo") => Some("bob")
+  match request.bearer_token() {
+    Some("alice-demo") => Some("alice")
+    Some("bob-demo") => Some("bob")
     _ => None
   }
 }
