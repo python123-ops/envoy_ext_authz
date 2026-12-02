@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.20` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.20 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.20` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.21` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.21 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.21` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -179,6 +179,22 @@ fn scopes_allow(granted : String, required : @authz.OAuthScopes) -> Bool {
 部署方可在装载静态权限配置时调用 `OAuthScopes::parse`，将结果复用于多个请求。单项检查用 `contains("orders:read")`。权限名区分大小写，多个权限用一个 ASCII 空格分隔。顺序和重复项不影响结果。`orders:read.all`、`orders:Read` 和 `orders:*` 均不授予 `orders:read`。空串、多余空格或非法字符会产生 `OAuthScopeError`。[RFC 6749 §3.3](https://datatracker.ietf.org/doc/html/rfc6749#section-3.3)
 
 运行 `moon run examples/server --target native -- scopes`。沿用上一节的 JWT 过滤器及元数据转发设置，在业务网关的 `route_config.virtual_hosts` 中用随附虚拟主机替换原有的 `orders.example.test` 条目。对 `GET /tenants/acme/orders/1/audit`，持有正确租户和两项权限的用户获准；缺少任一权限返回 403。已授权租户的合法请求若携带语法有效的 scope，而路由缺少 `required_scopes` 或配置语法有误，示例报告服务故障，网关返回 503。
+
+### 接入使用 `scp` 数组的签发方
+
+部分签发方在访问令牌中用 `"scp": ["orders:read", "orders:audit"]` 表示权限。通过 `with_jwt_fields` 将 `scp` 加入 `string_list_claims`，再用 `OAuthScopes::from_tokens` 将数组转换为权限集合。下面的函数可用于同步和异步策略。[Okta 访问令牌中的 scp 示例](https://developer.okta.com/docs/concepts/oauth-claims/)
+
+```moonbit
+fn array_scopes_allow(fields : @authz.JwtFields, required : @authz.OAuthScopes) -> Bool {
+  guard fields.string_list("scp") is Some(tokens) else { return false }
+  let granted = @authz.OAuthScopes::from_tokens(tokens) catch { _ => return false }
+  granted.contains_all(required)
+}
+```
+
+每个数组元素必须是一个完整权限名，大小写敏感。重复权限会合并；空数组、空元素和含空格的元素都会使整组无效。若数组含非字符串成员，`string_list` 返回 `None`。
+
+运行 `moon run examples/server --target native -- scope-array`，使用与 `scopes` 相同的 JWT 过滤器和路由配置。详情路由需要 `orders:read`；审计路由还需要 `orders:audit`。此模式的权限只取自已验签的 `scp` 数组，令牌中的 `scope` 字符串和请求头都不能补足缺失的权限。[路由配置](examples/oauth-scopes/virtual-host.yaml) · [订单策略](examples/server/policy.mbt)
 
 ## 查询外部权限服务
 
@@ -465,7 +481,7 @@ moon build --target native --release examples/server
 python3 verification/run.py
 ```
 
-最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`trace`、`tenant`、`async`、`route`、`readiness`、`bearer`、`problems`、`credentials`、`mtls`、`principal`、`jwt`、`scopes`、`roles`、`order-access`、`reload`、`reload-versioned`、`reload-checkpoint`、`metrics` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19006，以及为管理接口和凭据验收上游随机分配的回环端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
+最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`trace`、`tenant`、`async`、`route`、`readiness`、`bearer`、`problems`、`credentials`、`mtls`、`principal`、`jwt`、`scopes`、`scope-array`、`roles`、`order-access`、`reload`、`reload-versioned`、`reload-checkpoint`、`metrics` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19006，以及为管理接口和凭据验收上游随机分配的回环端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
 
 `route` 验收使用 `Host: orders.example.test`，会在调整网关配置后重复发送同一请求。`readiness` 验收则启动两个鉴权实例，检查网关识别的健康实例数，以及第一个实例停止接流、退出后订单请求能否到达上游。单独运行 `moon run examples/server --target native -- readiness` 后，在标准输入逐行输入 `ready`、`drain`、`ready` 即可切换状态，关闭输入后进程退出。可在 `readiness` 后传入第二个实例的端口。[就绪控制示例](examples/server/readiness.mbt) · [就绪探测验收结果](verification/readiness-results.json)
 
@@ -512,6 +528,8 @@ rc.18 在 Envoy 1.40.2 上通过了 197 个场景。新增的 6 项检查覆盖�
 rc.19 在 Envoy 1.40.2 上通过了 203 个场景。新增的 6 项检查中，Alice 使用混合大小写方案名和多个分隔空格后读到了订单，上游收到身份且没有收到原始凭据。Bob 访问同一订单得到 403。另 4 项凭据校验失败均返回 401，响应各带一条 Bearer 认证提示。[rc.19 联调结果](verification/bearer-token-results.json)
 
 rc.20 在 Envoy 1.40.2 上通过了 213 个场景。新增的 10 次订单请求中，只有签名有效、开关为布尔值 `true` 且租户匹配的一次到达上游。开关为 `false`、类型错误、字段缺失或跨租户读取共得到 8 次 403；签名无效的请求由 JWT 过滤器返回 401。[rc.20 联调结果](verification/jwt-boolean-results.json)
+
+rc.21 在 Envoy 1.40.2 上通过了 225 个场景。新增的 12 次请求中，读取订单详情和审计记录各成功一次，两次均向上游传递了确认的身份并移除了原始凭据。其余请求均在网关终止：权限不满足或跨租户返回 403，签名无效返回 401，路由缺少权限配置返回 503。本次验收使用本地签发的测试 JWT。[rc.21 联调结果](verification/jwt-scope-array-results.json)
 
 ## 性能复现
 

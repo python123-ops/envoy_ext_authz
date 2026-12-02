@@ -817,7 +817,7 @@ def verify_oauth_scopes(args, directory, upstream, envoy, key, valid):
         cases.append(verify_request(upstream, name, status, headers=headers, path=path, user=user,
                                     upstream_authorization=False if status == 200 else None))
         if status != 200:
-            denials[index] = "ext_authz_error" if status == 503 else "ext_authz_denied"
+            denials[index] = {401: "jwt_authn_access_denied", 403: "ext_authz_denied", 503: "ext_authz_error"}[status]
 
     def gateway(label):
         log = directory / ("scopes-" + label + ".log")
@@ -829,6 +829,23 @@ def verify_oauth_scopes(args, directory, upstream, envoy, key, valid):
     audit = ORDER + "/audit"
     forged = {"scope": "orders:read orders:audit", "x-jwt-scope": "orders:read orders:audit",
               "x-required-scopes": "orders:read", "required-scopes": "orders:read"}
+    with running([str(args.server), "scope-array"], directory / "scope-array-authz.log", 19001):
+        with gateway("array"):
+            array_reader = token(scp=["orders:read"])
+            array_auditor = token(scp=["orders:audit", "orders:read", "orders:audit"])
+            check("scope array grants order read", 200, array_reader, user="alice")
+            check("scope array satisfies both audit requirements", 200, array_auditor, path=audit, user="alice")
+            check("scope array still needs audit permission", 403, array_reader, path=audit)
+            check("scope array remains tenant scoped", 403, array_auditor, path="/tenants/other/orders/2")
+            check("scope array is required even with a signed scope string", 403, auditor, extra=forged)
+            for label, grant in (("empty", []), ("mixed", ["orders:read", True]),
+                                 ("embedded space", ["orders:read orders:audit"]),
+                                 ("empty member", ["orders:read", ""]), ("scalar", "orders:read")):
+                check("scope array rejects " + label, 403, token(scp=grant))
+            check("scope array requires configured route permissions", 503, array_reader,
+                  host="unconfigured.example.test", extra=forged)
+            check("scope array requires a verified signature", 401,
+                  sign_jwt(key, {**valid, "scp": ["orders:read"]}, corrupt_signature=True))
     with running([str(args.server), "scopes"], directory / "scopes-authz.log", 19001):
         with gateway("orders"):
             check("read scope grants order access", 200, reader, user="alice")

@@ -133,17 +133,47 @@ fn scoped_order_policy(
   attributes : @authz.PolicyAttributes,
   claims : Map[String, String],
 ) -> @authz.Decision {
-  guard jwt_order_user(
-      request,
-      claims.get("sub"),
-      claims.get("tenant"),
-      allow_audit=true,
-    )
-    is Some(user) &&
-    claims.get("scope") is Some(grant) else {
+  guard claims.get("scope") is Some(grant) else { return Deny(403) }
+  let granted = @authz.OAuthScopes::parse(grant) catch { _ => return Deny(403) }
+  check_order_scopes(
+    request,
+    attributes,
+    claims.get("sub"),
+    claims.get("tenant"),
+    granted,
+  )
+}
+
+///|
+fn scoped_array_order_policy(
+  request : @authz.Request,
+  attributes : @authz.PolicyAttributes,
+  fields : @authz.JwtFields,
+) -> @authz.Decision {
+  guard fields.string_list("scp") is Some(tokens) else { return Deny(403) }
+  let granted = @authz.OAuthScopes::from_tokens(tokens) catch {
+    _ => return Deny(403)
+  }
+  check_order_scopes(
+    request,
+    attributes,
+    fields.string("sub"),
+    fields.string("tenant"),
+    granted,
+  )
+}
+
+///|
+fn check_order_scopes(
+  request : @authz.Request,
+  attributes : @authz.PolicyAttributes,
+  subject : String?,
+  tenant : String?,
+  granted : @authz.OAuthScopes,
+) -> @authz.Decision {
+  guard jwt_order_user(request, subject, tenant, allow_audit=true) is Some(user) else {
     return Deny(403)
   }
-  let granted = @authz.OAuthScopes::parse(grant) catch { _ => return Deny(403) }
   guard attributes.route_context.get("required_scopes") is Some(requirement) else {
     return Unavailable
   }

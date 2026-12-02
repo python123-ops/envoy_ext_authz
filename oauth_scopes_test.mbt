@@ -7,6 +7,41 @@ fn invalid_oauth_scope(value : String) -> Bool {
 }
 
 ///|
+test "array scope grants keep token boundaries and are independent of the caller's array" {
+  let input = ["orders:read", "a,b", "a+b", "orders:read", "Orders:Audit"]
+  let grant = @envoy_ext_authz.OAuthScopes::from_tokens(input)
+  input[0] = "orders:write"
+  let expected = @envoy_ext_authz.OAuthScopes::parse(
+    "Orders:Audit a+b a,b orders:read",
+  )
+  assert_true(grant.contains_all(expected))
+  assert_true(expected.contains_all(grant))
+  assert_false(grant.contains("orders:write"))
+  assert_false(grant.contains("orders:audit"))
+}
+
+///|
+test "array scopes must be nonempty and every element must be one complete token" {
+  let invalid : Array[Array[String]] = [
+    [],
+    [""],
+    [" "],
+    ["orders:read orders:audit"],
+    ["orders:read", ""],
+    ["orders:read", "orders\twrite"],
+    ["é", "orders:read"],
+    ["\"admin\""],
+    ["x\\y"],
+  ]
+  for values in invalid {
+    let result = Ok(@envoy_ext_authz.OAuthScopes::from_tokens(values)) catch {
+      e => Err(e)
+    }
+    assert_true(result is Err(InvalidSyntax))
+  }
+}
+
+///|
 test "RFC 6749 single-token grammar across the ASCII range" {
   for code in 0..<128 {
     let token = code.to_char().unwrap().to_string()

@@ -113,6 +113,7 @@ pub struct OAuthScopes {
 }
 pub fn OAuthScopes::contains(Self, String) -> Bool
 pub fn OAuthScopes::contains_all(Self, Self) -> Bool
+pub fn OAuthScopes::from_tokens(Array[String]) -> Self raise OAuthScopeError
 pub fn OAuthScopes::parse(String) -> Self raise OAuthScopeError
 
 pub(all) struct PolicyAttributes {

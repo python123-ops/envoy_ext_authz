@@ -180,6 +180,16 @@ async fn main {
         allowed_headers=[],
         identity_headers~,
       ).without_upstream_authorization()
+    [_, "scope-array"] =>
+      @authz.Service::with_jwt_fields(
+        scoped_array_order_policy,
+        payload_key="orders",
+        string_claims=["sub", "tenant"],
+        string_list_claims=["scp"],
+        allowed_context_keys=["required_scopes"],
+        allowed_headers=[],
+        identity_headers~,
+      ).without_upstream_authorization()
     [_, "order-access"] =>
       @authz.Service::with_jwt_fields(
         (request, _, fields) => {
@@ -212,7 +222,7 @@ async fn main {
       ).without_upstream_authorization()
     _ =>
       fail(
-        "Usage: server simple | trace | bearer | problems | credentials | tenant | async | route | principal | jwt | scopes | roles | order-access | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
+        "Usage: server simple | trace | bearer | problems | credentials | tenant | async | route | principal | jwt | scopes | scope-array | roles | order-access | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
       )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)

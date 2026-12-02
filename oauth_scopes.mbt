@@ -1,5 +1,5 @@
 ///|
-/// A scope string did not match the grammar in RFC 6749 section 3.3.
+/// The grant was empty or contained an invalid RFC 6749 scope token.
 #derive(Debug)
 pub suberror OAuthScopeError {
   InvalidSyntax
@@ -14,14 +14,31 @@ pub struct OAuthScopes {
 ///|
 /// Parse one or more tokens separated by single ASCII spaces.
 pub fn OAuthScopes::parse(value : String) -> OAuthScopes raise OAuthScopeError {
+  parse_scope_tokens(value.split(" "))
+}
+
+///|
+/// Construct a grant from a nonempty array of individual scope tokens.
+/// Each element must be one complete token. Repeated tokens are accepted.
+pub fn OAuthScopes::from_tokens(
+  values : Array[String],
+) -> OAuthScopes raise OAuthScopeError {
+  parse_scope_tokens(values.iter().map(value => value[:]))
+}
+
+///|
+fn parse_scope_tokens(
+  values : Iter[StringView],
+) -> OAuthScopes raise OAuthScopeError {
   let tokens : Map[String, Unit] = Map([])
-  for token in value.split(" ") {
+  for token in values {
     guard !token.is_empty() &&
       token.iter().all(c => c >= '!' && c <= '~' && c != '"' && c != '\\') else {
       raise InvalidSyntax
     }
     tokens[token.to_owned()] = ()
   }
+  guard !tokens.is_empty() else { raise InvalidSyntax }
   { tokens, }
 }
 
