@@ -323,10 +323,21 @@ fn overwrite_header(key : String, value : Bytes) -> Bytes {
 }
 
 ///|
+let problem_content_type : Bytes = overwrite_header(
+  "content-type", b"application/problem+json",
+)
+
+///|
+let problem_cache_control : Bytes = overwrite_header(
+  "cache-control", b"no-store",
+)
+
+///|
 fn encode_response(
   decision : Decision,
   identity_headers : Array[String],
   bearer_challenge? : String,
+  denial_problem? : Bytes,
   credential_headers~ : Array[String] = no_credential_headers,
 ) -> Bytes raise {
   let response = @proto.PbWriter::new()
@@ -382,6 +393,11 @@ fn encode_response(
           2,
           overwrite_header("www-authenticate", @utf8.encode(challenge)),
         )
+      }
+      if denial_problem is Some(body) {
+        denied.message_(2, problem_content_type)
+        denied.message_(2, problem_cache_control)
+        denied.bytes_(3, body)
       }
       response.message_(1, status.to_bytes())
       response.message_(2, denied.to_bytes())

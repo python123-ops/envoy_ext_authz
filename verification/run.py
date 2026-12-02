@@ -40,6 +40,12 @@ class Upstream(BaseHTTPRequestHandler):
     disable_nagle_algorithm = True
 
     def do_GET(self):
+        self.send_order(write_body=True)
+
+    def do_HEAD(self):
+        self.send_order(write_body=False)
+
+    def send_order(self, *, write_body):
         with self.server.lock:
             self.server.requests += 1
             self.server.requests_with_authorization += int("Authorization" in self.headers)
@@ -48,7 +54,8 @@ class Upstream(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if write_body:
+            self.wfile.write(body)
 
     def log_message(self, *args):
         pass
@@ -141,28 +148,36 @@ def running(command, log, port, *, stdin=None, cwd=None):
                     process.kill()
 
 
-def call(conn, path=ORDER, headers=HEADERS):
-    conn.request("GET", path, headers=headers)
+def call(conn, path=ORDER, headers=HEADERS, *, method="GET"):
+    conn.request(method, path, headers=headers)
     response = conn.getresponse()
     return response, response.read()
 
 
-def call_gateway(path=ORDER, headers=HEADERS, *, tls_context=None):
+def call_gateway(path=ORDER, headers=HEADERS, *, tls_context=None, method="GET"):
     conn = http.client.HTTPConnection("127.0.0.1", 19000, timeout=3)
     try:
         if tls_context is not None:
             conn.connect()
             conn.sock = tls_context.wrap_socket(conn.sock, server_hostname=ORDERS_HOST)
-        return call(conn, path, headers)
+        if method == "HEAD":
+            conn.request("HEAD", path, headers={**headers, "Connection": "close"})
+            with conn.getresponse() as response:
+                # HTTPResponse.read() discards HEAD bodies by design. Check the
+                # buffered socket after its parsed headers, including read-ahead.
+                # EOF proves zero wire bytes; one byte is enough to fail the test.
+                prefix = response.fp.read(1)
+            return response, prefix
+        return call(conn, path, headers, method=method)
     finally:
         conn.close()
 
 
 def verify_request(upstream, name, expected, *, path=ORDER, headers=HEADERS, user=None,
-                   challenges=None, upstream_authorization=None, tls_context=None):
+                   challenges=None, upstream_authorization=None, tls_context=None, method="GET", inspect_response=None):
     before = upstream.requests
     before_authorization = upstream.requests_with_authorization
-    response, body = call_gateway(path, headers, tls_context=tls_context)
+    response, body = call_gateway(path, headers, tls_context=tls_context, method=method)
     status = response.status
     arrived = upstream.requests - before
     if status != expected or arrived != int(expected == 200):
@@ -183,6 +198,8 @@ def verify_request(upstream, name, expected, *, path=ORDER, headers=HEADERS, use
         if arrived != 1 or count != int(upstream_authorization):
             raise AssertionError(f"{name}: unexpected Authorization presence at upstream")
         case["upstream_authorization_present"] = bool(count)
+    if inspect_response is not None:
+        case.update(inspect_response(response, body))
     return case
 
 
@@ -1309,6 +1326,90 @@ def verify_credentials(args, tmp, envoy):
     return cases
 
 
+def verify_problem_details(args, tmp, upstream, envoy):
+    media = "application/problem+json"
+    details = {
+        401: ("Unauthorized", "Provide an order access token."),
+        403: ("Forbidden", "This account cannot read the requested order."),
+    }
+    probe_path = "/tenants/problem-path-probe/orders/1?ref=problem-query-probe"
+    incoming = {"x-problem-client": "problem-input-probe", "x-authenticated-user": "problem-identity-probe"}
+    cases = []
+
+    def unique_members(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise AssertionError("duplicate JSON member in problem details")
+        return obj
+
+    def check(name, status, *, path=ORDER, auth=None, method="GET", formatted=False):
+        def inspect(response, body):
+            types = response.headers.get_all("Content-Type", [])
+            caches = response.headers.get_all("Cache-Control", [])
+            result = {"client_body_bytes": len(body)}
+            lengths = response.headers.get_all("Content-Length", [])
+            if method == "GET" and lengths:
+                if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0]) or int(lengths[0]) != len(body):
+                    raise AssertionError(f"{name}: Content-Length differs from response bytes")
+                result["content_length"] = int(lengths[0])
+            if formatted:
+                if types != [media] or caches != ["no-store"]:
+                    raise AssertionError(f"{name}: incorrect Content-Type or Cache-Control")
+                result.update(content_type=types[0], cache_control=caches[0])
+                wire_headers = "\n".join(f"{k}: {v}" for k, v in response.getheaders()).encode("latin-1")
+                returned = (body + b"\n" + wire_headers).lower()
+                markers = (path, "problem-path-probe", "problem-query-probe", "x-problem-client",
+                           *incoming.values(), "problem-token-probe", "bob-demo")
+                if any(value.lower().encode("ascii") in returned for value in markers):
+                    raise AssertionError(f"{name}: request data reflected in denial")
+                if method == "HEAD":
+                    if body:
+                        raise AssertionError(f"{name}: bytes followed the HEAD response headers")
+                    result["wire_body_bytes"] = len(body)
+                else:
+                    title, detail = details[status]
+                    expected = {"type": "about:blank", "title": title, "status": status, "detail": detail}
+                    problem = json.loads(body.decode("utf-8"), object_pairs_hook=unique_members)
+                    if problem != expected or type(problem["status"]) is not int:
+                        raise AssertionError(f"{name}: incorrect problem members or types")
+                    result["problem"] = problem
+            else:
+                if any(media in t.lower() for t in types) or caches:
+                    raise AssertionError(f"{name}: unexpected problem response headers")
+                if status == 401 and body:
+                    raise AssertionError(f"{name}: legacy denial body changed")
+                if status == 503:
+                    try:
+                        parsed = json.loads(body)
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        parsed = None
+                    if isinstance(parsed, dict) and parsed.keys() & {"type", "title", "status", "detail"}:
+                        raise AssertionError(f"{name}: unexpected problem body on service error")
+                result["problem_content_type"] = False
+            return result
+
+        cases.append(verify_request(
+            upstream, name, status, method=method, path=path, headers={**incoming, **(auth or {})},
+            user="alice" if status == 200 else None, upstream_authorization=False if status == 200 else None,
+            challenges=['Bearer realm="orders"'] if status == 401 else [], inspect_response=inspect))
+
+    for mode in ("bearer", "problems"):
+        with ExitStack() as processes:
+            processes.enter_context(running([str(args.server), mode], tmp / f"denial-{mode}.log", 19001))
+            processes.enter_context(running(envoy + [str(CONFIG)], tmp / f"denial-envoy-{mode}.log", 19000))
+            if mode == "bearer":
+                check("legacy bearer denial keeps empty response body", 401)
+                continue
+            check("unauthorized problem composes with bearer challenge", 401, path=probe_path,
+                  auth={"Authorization": "Bearer problem-token-probe"}, formatted=True)
+            check("forbidden problem omits bearer challenge", 403, path=probe_path,
+                  auth={"Authorization": "Bearer bob-demo"}, formatted=True)
+            check("HEAD denial returns problem headers without a client body", 401, method="HEAD", formatted=True)
+            check("problem configuration preserves allowed order response", 200, auth=HEADERS)
+            check("unavailable policy has no SDK problem response", 503, path="/maintenance", auth=HEADERS)
+    return cases
+
+
 def benchmark(count, workers, expected_identity):
     def batch(size):
         samples = []
@@ -1430,6 +1531,7 @@ def verify(args, tmp, upstream):
     cases.extend(verify_checkpoint(args, tmp, upstream, envoy))
     cases.extend(verify_metrics(args, tmp, upstream, envoy))
     cases.extend(verify_credentials(args, tmp, envoy))
+    cases.extend(verify_problem_details(args, tmp, upstream, envoy))
     if args.samples:
         config = yaml.safe_load(CONFIG.read_text())
         manager = http_manager(config)

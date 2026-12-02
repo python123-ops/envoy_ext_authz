@@ -62,13 +62,7 @@ async fn main {
   if args is [_, "metrics"] {
     let metrics = @authz.CheckMetrics::new()
     let service = @authz.Service::new(
-        request => {
-          if request.path == "/maintenance" {
-            Unavailable
-          } else {
-            simple_policy(request)
-          }
-        },
+        orders_with_maintenance,
         allowed_headers~,
         identity_headers~,
       )
@@ -100,6 +94,19 @@ async fn main {
     [_, "bearer"] =>
       @authz.Service::new(simple_policy, allowed_headers~, identity_headers~)
       .with_bearer_challenge("orders")
+      .without_upstream_authorization()
+    [_, "problems"] =>
+      @authz.Service::new(
+        orders_with_maintenance,
+        allowed_headers~,
+        identity_headers~,
+      )
+      .with_bearer_challenge("orders")
+      .with_denial_problem(401, detail="Provide an order access token.")
+      .with_denial_problem(
+        403,
+        detail="This account cannot read the requested order.",
+      )
       .without_upstream_authorization()
     [_, "credentials"] =>
       @authz.Service::new(
@@ -153,7 +160,7 @@ async fn main {
       ).without_upstream_authorization()
     _ =>
       fail(
-        "Usage: server simple | bearer | credentials | tenant | async | route | principal | jwt | scopes | roles | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
+        "Usage: server simple | bearer | problems | credentials | tenant | async | route | principal | jwt | scopes | roles | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
       )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)

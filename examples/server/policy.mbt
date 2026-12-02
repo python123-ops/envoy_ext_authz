@@ -14,6 +14,15 @@ fn simple_policy(request : @authz.Request) -> @authz.Decision {
 }
 
 ///|
+fn orders_with_maintenance(request : @authz.Request) -> @authz.Decision {
+  if request.path == "/maintenance" {
+    Unavailable
+  } else {
+    simple_policy(request)
+  }
+}
+
+///|
 fn api_key_policy(request : @authz.Request) -> @authz.Decision {
   let user = match request.headers.get("x-api-key") {
     Some("alice-demo") => Some("alice")

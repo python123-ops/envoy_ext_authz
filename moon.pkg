@@ -1,5 +1,6 @@
 import {
   "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/json",
   "moonbitstack/moonrpc/proto",
   "moonbitstack/moonvar/leb128",
 }

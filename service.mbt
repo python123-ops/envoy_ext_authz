@@ -102,6 +102,8 @@ priv struct ServiceConfig {
   allowed_context_keys : Array[String]
   read_source_principal : Bool
   bearer_challenge : String?
+  unauthorized_problem : Bytes?
+  forbidden_problem : Bytes?
   credential_headers : Array[String]
   metrics : CheckMetrics?
 }
@@ -149,6 +151,8 @@ fn ServiceConfig::new(
     allowed_context_keys: [],
     read_source_principal: false,
     bearer_challenge: None,
+    unauthorized_problem: None,
+    forbidden_problem: None,
     credential_headers: no_credential_headers,
     metrics: None,
   }
@@ -272,13 +276,17 @@ fn ServiceConfig::response(
   self : ServiceConfig,
   decision : Decision,
 ) -> Bytes raise CheckError {
-  if decision is Unavailable {
-    raise PolicyUnavailable
+  let denial_problem = match decision {
+    Unavailable => raise PolicyUnavailable
+    Deny(401) => self.unauthorized_problem
+    Deny(403) => self.forbidden_problem
+    Allow(_) | Deny(_) => None
   }
   encode_response(
     decision,
     self.identity_headers,
     bearer_challenge?=self.bearer_challenge,
+    denial_problem?,
     credential_headers=self.credential_headers,
   ) catch {
     _ => raise InvalidDecision

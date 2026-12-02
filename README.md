@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.16` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户和角色，或路由要求的 OAuth 权限来授权。使用 rc.16 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.16` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.17` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户和角色，或路由要求的 OAuth 权限来授权。使用 rc.17 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.17` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -56,6 +56,27 @@ fn protect_orders(service : @authz.Service) -> @authz.Service raise @authz.Beare
 
 - `with_bearer_challenge("orders")` 让 `Deny(401)` 携带一条 `WWW-Authenticate: Bearer realm="orders"`。权限不足的 403 和鉴权服务故障沿用各自的响应。`realm` 接受 1–128 个可打印 ASCII 字符，SDK 会转义双引号和反斜杠。重复设置时以后一个值为准。[RFC 6750 §3](https://datatracker.ietf.org/doc/html/rfc6750#section-3)
 - `without_upstream_authorization()` 让 Envoy 在放行时移除整个 `Authorization` 请求头，适用于上游只消费 `x-authenticated-user` 等已验证身份的部署。仍需原始凭据的上游可以只启用前一项。两个方法均返回新的服务配置，`AsyncService` 提供相同的方法。[Envoy 响应字段](https://www.envoyproxy.io/docs/envoy/latest/api-v3/service/auth/v3/external_auth.proto#envoy-v3-api-field-service-auth-v3-okhttpresponse-headers-to-remove) · [Bearer 验收结果](verification/bearer-results.json)
+
+### 向 API 客户端返回结构化的 401 和 403
+
+订单客户端可以根据 HTTP 状态决定提示用户登录或申请访问权限。用 `with_denial_problem` 给所需状态配置一份 RFC 9457 JSON 正文。同步和异步服务都支持这个方法。下面的示例为 401 提供一条操作提示，403 使用标准标题。[RFC 9457](https://www.rfc-editor.org/rfc/rfc9457.html#section-4.2.1)
+
+```moonbit
+fn order_denials(service : @authz.Service) -> @authz.Service raise @authz.DenialProblemError {
+  service.with_denial_problem(401, detail="Provide an order access token.").with_denial_problem(403)
+}
+```
+
+启用后的 GET 拒绝响应携带 `Content-Type: application/problem+json` 和 `Cache-Control: no-store`。其 `type` 为 `about:blank`，`status` 为实际 HTTP 状态码，`title` 为 `Unauthorized` 或 `Forbidden`。可选的 `detail` 是服务配置中的固定字符串，按 UTF-8 计最多 1024 字节。SDK 在配置时校验并序列化正文。两个状态分别配置，重复配置同一状态时使用最后一份内容。Bearer 服务可同时使用 `with_bearer_challenge` 在 401 上返回认证提示。
+
+在两个终端分别运行 `moon run examples/server --target native -- problems` 和 `envoy -c verification/envoy.yaml`。以下两个请求分别触发 401 和 403，均由网关直接回复。
+
+```sh
+curl -i http://127.0.0.1:19000/tenants/acme/orders/1
+curl -i -H 'Authorization: Bearer bob-demo' http://127.0.0.1:19000/tenants/acme/orders/1
+```
+
+该配置只作用于策略发出的拒绝。JWT 过滤器提前拦截和鉴权服务故障时的响应由网关生成。若部署设置了 `max_denied_response_body_bytes`，应为序列化后的完整 JSON 留足空间，截断会破坏正文。[示例服务](examples/server/main.mbt) · [Envoy 拒绝响应大小设置](https://github.com/envoyproxy/envoy/blob/v1.40.2/api/envoy/extensions/filters/http/ext_authz/v3/ext_authz.proto#L337-L345)
 
 ### 网关验证 API key 后移除上游凭据
 
@@ -406,7 +427,7 @@ moon build --target native --release examples/server
 python3 verification/run.py
 ```
 
-最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`tenant`、`async`、`route`、`readiness`、`bearer`、`credentials`、`mtls`、`principal`、`jwt`、`scopes`、`roles`、`reload`、`reload-versioned`、`reload-checkpoint`、`metrics` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19006，以及为管理接口和凭据验收上游随机分配的回环端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
+最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`tenant`、`async`、`route`、`readiness`、`bearer`、`problems`、`credentials`、`mtls`、`principal`、`jwt`、`scopes`、`roles`、`reload`、`reload-versioned`、`reload-checkpoint`、`metrics` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19006，以及为管理接口和凭据验收上游随机分配的回环端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
 
 `route` 验收使用 `Host: orders.example.test`，会在调整网关配置后重复发送同一请求。`readiness` 验收则启动两个鉴权实例，检查网关识别的健康实例数，以及第一个实例停止接流、退出后订单请求能否到达上游。单独运行 `moon run examples/server --target native -- readiness` 后，在标准输入逐行输入 `ready`、`drain`、`ready` 即可切换状态，关闭输入后进程退出。可在 `readiness` 后传入第二个实例的端口。[就绪控制示例](examples/server/readiness.mbt) · [就绪探测验收结果](verification/readiness-results.json)
 
@@ -445,6 +466,8 @@ rc.14 通过了 174 个场景。新增 11 个检查点场景使用同一台 Envo
 rc.15 通过了 179 个场景。新增验收分别触发 200、401、403 和 503，四种结果各自增加对应计数一次。只有 200 到达上游，上游收到确认的身份和已移除凭据的请求。重复抓取指标、访问未知路径以及使用错误的 HTTP 方法均未改变计数。[rc.15 联调结果](verification/check-metrics-results.json)
 
 rc.16 通过了 185 个场景。新增的 6 个场景用同一组请求头比较两种配置。默认配置下，上游收到了四个凭据头。启用清理后，上游收到了确认的身份和原订单引用，四个凭据头的出现次数均为零。只带有效 API key 的请求也能放行。API key 缺失或无效时返回 401，Bob 的 key 读取 Alice 的订单时返回 403，三个请求均未到达上游。[rc.16 联调结果](verification/credential-headers-results.json)
+
+rc.17 通过了 191 个场景。启用结构化拒绝响应后，GET 请求的 401 和 403 均返回 `application/problem+json` 和 `Cache-Control: no-store`，只有 401 携带 Bearer 认证提示。HEAD 请求收到相同的 401 响应头，连接上实际发送的正文字节数为零。获准的订单请求到达上游，策略服务故障仍由网关返回 503。[rc.17 联调结果](verification/denial-problem-results.json)
 
 ## 性能复现
 
