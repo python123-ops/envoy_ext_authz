@@ -1410,6 +1410,44 @@ def verify_problem_details(args, tmp, upstream, envoy):
     return cases
 
 
+def verify_trace_context(args, tmp, upstream, envoy):
+    trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
+    parent_id = "00f067aa0ba902b7"
+    trace = f"00-{trace_id}-{parent_id}"
+    log = tmp / "trace-authz.log"
+    cases = []
+    with running([str(args.server), "trace"], log, 19001), running(
+        envoy + [str(CONFIG)], tmp / "trace-envoy.log", 19000
+    ):
+        for name, auth, parent, status in (
+            ("sampled trace on allowed order", HEADERS, trace + "-01", 200),
+            ("trace does not grant another reader access", {"Authorization": "Bearer bob-demo"}, trace + "-fe", 403),
+            ("malformed trace leaves allowed order available", HEADERS, "invalid-trace-probe", 200),
+            ("missing trace leaves allowed order available", HEADERS, None, 200),
+            ("valid trace does not authenticate the caller", {}, trace + "-ff", 401),
+        ):
+            headers = dict(auth)
+            if parent is not None:
+                headers["traceparent"] = parent
+            cases.append(verify_request(upstream, name, status, headers=headers,
+                                        user="alice" if status == 200 else None,
+                                        upstream_authorization=False if status == 200 else None))
+        expected = [f"trace_id={trace_id} parent_id={parent_id} sampled={bit}"
+                    for bit in ("true", "false", "true")]
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            output = log.read_text()
+            lines = [line for line in output.splitlines() if line.startswith("trace_id=")]
+            if len(lines) >= len(expected):
+                break
+            time.sleep(0.02)
+        if lines != expected or any(marker in output for marker in ("invalid-trace-probe", "alice-demo", "bob-demo")):
+            raise AssertionError("unexpected trace log records")
+        cases.append({"case": "validated trace log records", "records": len(lines),
+                      "sampled": [True, False, True]})
+    return cases
+
+
 def benchmark(count, workers, expected_identity):
     def batch(size):
         samples = []
@@ -1532,6 +1570,7 @@ def verify(args, tmp, upstream):
     cases.extend(verify_metrics(args, tmp, upstream, envoy))
     cases.extend(verify_credentials(args, tmp, envoy))
     cases.extend(verify_problem_details(args, tmp, upstream, envoy))
+    cases.extend(verify_trace_context(args, tmp, upstream, envoy))
     if args.samples:
         config = yaml.safe_load(CONFIG.read_text())
         manager = http_manager(config)

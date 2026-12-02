@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.17` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户和角色，或路由要求的 OAuth 权限来授权。使用 rc.17 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.17` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.18` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户和角色，或路由要求的 OAuth 权限来授权。使用 rc.18 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.18` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -418,6 +418,20 @@ fn observe_orders(service : @authz.Service) -> (@authz.Service, @authz.CheckMetr
 
 运行 `moon run examples/server --target native -- metrics`，再在另一个终端运行 `curl -fsS http://127.0.0.1:19006/metrics`。示例在独立的回环端口暴露指标，gRPC 鉴权仍监听 19001。经示例网关读取订单可观察放行和拒绝计数，请求 `/maintenance` 可观察策略故障。采集指标本身不触发鉴权。[指标端点示例](examples/server/metrics.mbt) · [Prometheus 文本格式](https://prometheus.io/docs/instrumenting/exposition_formats/)
 
+## 将鉴权事件关联到分布式追踪
+
+在同步或异步服务的 `allowed_headers` 中加入 `traceparent`，策略即可通过 `request.trace_parent()` 读取入站 W3C 版本 `00` 的追踪上下文。用 `trace_id` 关联同一条调用链，用 `parent_id` 关联发送方的 span。`trace_flags` 保留整个标志字节，`sampled()` 读取最低位。标识和采样建议可由客户端填写，订单权限仍由已验证的凭据决定。[W3C Trace Context](https://www.w3.org/TR/trace-context/#traceparent-header)
+
+```moonbit
+fn incoming_trace_id(request : @authz.Request) -> String? {
+  request.trace_parent().map(parent => parent.trace_id)
+}
+```
+
+对于已经解码的请求，未选取该头、缺少该头、单个值格式错误、ID 全零或版本不支持时返回 `None`。从其他 HTTP 框架取得单个字段值时可以直接调用 `TraceParent::parse(value)`。SDK 的请求解码规则仍然适用，例如重复的已选原始头会在进入策略前被拒绝。
+
+运行 `moon run examples/server --target native -- trace` 启动示例。经网关发送带有 `traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01` 的订单请求，可在鉴权服务的标准输出中找到对应记录。示例在后台写入已解析的标识及采样位。日志队列最多容纳 128 条，队列满时丢弃新记录，策略无需等待日志写入。
+
 ## 运行订单示例
 
 ```sh
@@ -427,7 +441,7 @@ moon build --target native --release examples/server
 python3 verification/run.py
 ```
 
-最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`tenant`、`async`、`route`、`readiness`、`bearer`、`problems`、`credentials`、`mtls`、`principal`、`jwt`、`scopes`、`roles`、`reload`、`reload-versioned`、`reload-checkpoint`、`metrics` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19006，以及为管理接口和凭据验收上游随机分配的回环端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
+最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`trace`、`tenant`、`async`、`route`、`readiness`、`bearer`、`problems`、`credentials`、`mtls`、`principal`、`jwt`、`scopes`、`roles`、`reload`、`reload-versioned`、`reload-checkpoint`、`metrics` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19006，以及为管理接口和凭据验收上游随机分配的回环端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
 
 `route` 验收使用 `Host: orders.example.test`，会在调整网关配置后重复发送同一请求。`readiness` 验收则启动两个鉴权实例，检查网关识别的健康实例数，以及第一个实例停止接流、退出后订单请求能否到达上游。单独运行 `moon run examples/server --target native -- readiness` 后，在标准输入逐行输入 `ready`、`drain`、`ready` 即可切换状态，关闭输入后进程退出。可在 `readiness` 后传入第二个实例的端口。[就绪控制示例](examples/server/readiness.mbt) · [就绪探测验收结果](verification/readiness-results.json)
 
@@ -469,12 +483,14 @@ rc.16 通过了 185 个场景。新增的 6 个场景用同一组请求头比较
 
 rc.17 通过了 191 个场景。启用结构化拒绝响应后，GET 请求的 401 和 403 均返回 `application/problem+json` 和 `Cache-Control: no-store`，只有 401 携带 Bearer 认证提示。HEAD 请求收到相同的 401 响应头，连接上实际发送的正文字节数为零。获准的订单请求到达上游，策略服务故障仍由网关返回 503。[rc.17 联调结果](verification/denial-problem-results.json)
 
+rc.18 在 Envoy 1.40.2 上通过了 197 个场景。新增的 6 项检查覆盖订单响应和追踪日志。5 次请求中，有效追踪标识对应的 200、403 和 401 各产生一条日志；合法用户在标识缺失或格式错误时仍能读取订单。这两次请求均未写入追踪日志。[rc.18 联调结果](verification/trace-context-results.json)
+
 ## 性能复现
 
 ```sh
 python3 verification/run.py --samples 2000 --concurrency 8 --output _build/envoy-latency.json
 ```
 
-脚本在相同 Envoy 配置、上游和请求下比较同步租户策略与关闭外部鉴权的结果。每组预热后，经 8 个客户端并发发送 2,000 个请求。仓库保存的 `linux-results.json` 是 rc.1 的本机回环基线，包含 Envoy 和 Python 测试上游的耗时。[同步策略基线](verification/linux-results.json) · [Linux CI](.github/workflows/verify.yml)
+脚本在相同 Envoy 配置、上游和请求下比较同步租户策略与关闭外部鉴权的结果。每组预热后，经 8 个客户端并发发送 2,000 个请求。仓库保存的 `linux-results.json` 是 rc.1 的本机回环基线，包含 Envoy 和 Python 测试上游的耗时。[同步策略基线](verification/linux-results.json) · [Linux CI](https://github.com/python123-ops/envoy_ext_authz/actions/workflows/verify.yml)
 
 本项目采用 Apache-2.0 许可证。[LICENSE](LICENSE)

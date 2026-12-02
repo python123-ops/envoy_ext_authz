@@ -124,6 +124,7 @@ pub(all) struct Request {
   path : String
   headers : Map[String, String]
 }
+pub fn Request::trace_parent(Self) -> TraceParent?
 
 pub struct Service {
   // private fields
@@ -139,6 +140,14 @@ pub fn Service::with_jwt_fields((Request, PolicyAttributes, JwtFields) -> Decisi
 pub fn Service::with_metrics(Self, CheckMetrics) -> Self
 pub fn Service::without_upstream_authorization(Self) -> Self
 pub fn Service::without_upstream_credentials(Self, Array[String]) -> Self raise CredentialHeaderError
+
+pub struct TraceParent {
+  trace_id : String
+  parent_id : String
+  trace_flags : Byte
+}
+pub fn TraceParent::parse(String) -> Self?
+pub fn TraceParent::sampled(Self) -> Bool
 
 // Type aliases
 

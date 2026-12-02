@@ -10,6 +10,37 @@ async fn main {
   let args = @env.args()
   let allowed_headers = ["authorization"]
   let identity_headers = ["x-authenticated-user"]
+  if args is [_, "trace"] {
+    let traces : @async.Queue[@authz.TraceParent] = @async.Queue::Queue(
+      kind=DiscardLatest(128),
+    )
+    let service = @authz.Service::new(
+      request => {
+        if request.trace_parent() is Some(parent) {
+          ignore(traces.try_put(parent)) catch {
+            _ => ()
+          }
+        }
+        simple_policy(request)
+      },
+      allowed_headers=["authorization", "traceparent"],
+      identity_headers~,
+    ).without_upstream_authorization()
+    @async.any([
+      () => @transport.serve(service, host="127.0.0.1", port=19001),
+      () => {
+        for ;; {
+          let parent = traces.get()
+          @stdio.stdout.write(
+            "trace_id=\{parent.trace_id} parent_id=\{parent.parent_id} sampled=\{parent.sampled()}\n",
+          ) catch {
+            _ => ()
+          }
+        }
+      },
+    ])
+    return
+  }
   if args is [_, "mtls", ..] {
     guard args is [_, _, chain, key, ca] else {
       fail("Usage: server mtls <chain.pem> <key.pem> <client-ca.pem>")
@@ -160,7 +191,7 @@ async fn main {
       ).without_upstream_authorization()
     _ =>
       fail(
-        "Usage: server simple | bearer | problems | credentials | tenant | async | route | principal | jwt | scopes | roles | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
+        "Usage: server simple | trace | bearer | problems | credentials | tenant | async | route | principal | jwt | scopes | roles | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
       )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)
