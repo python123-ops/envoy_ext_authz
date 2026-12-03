@@ -824,6 +824,9 @@ def verify_oauth_scopes(args, directory, upstream, envoy, key, valid):
         logs.append(log)
         return run_jwt_gateway(config, directory, envoy, log)
 
+    route_contexts = [route["typed_per_filter_config"]["envoy.filters.http.ext_authz"]
+                      ["check_settings"]["context_extensions"] for route in scoped_host["routes"]]
+    audit_context = next(c for c in route_contexts if c["required_scopes"] == "orders:read orders:audit")
     reader = token(scope="orders:read")
     auditor = token(scope="orders:audit orders:read")
     audit = ORDER + "/audit"
@@ -869,8 +872,6 @@ def verify_oauth_scopes(args, directory, upstream, envoy, key, valid):
                   host="unconfigured.example.test", extra=forged)
             check("configured audit route still serves after denials", 200, auditor, path=audit, user="alice")
 
-        route_contexts = [route["typed_per_filter_config"]["envoy.filters.http.ext_authz"]
-                          ["check_settings"]["context_extensions"] for route in scoped_host["routes"]]
         read_requirement = next(c for c in route_contexts if c["required_scopes"] == "orders:read")
         read_requirement["required_scopes"] = "orders:read  orders:audit"
         with gateway("invalid-config"):
@@ -880,6 +881,29 @@ def verify_oauth_scopes(args, directory, upstream, envoy, key, valid):
         with gateway("tightened-config"):
             check("same read token denied after route scopes tighten", 403, reader)
             check("valid token serves after route scope repair", 200, auditor, user="alice")
+
+    audit_context.update(required_scopes="orders:read", required_any_scopes="orders:audit orders:external-audit")
+    for mode, claim in (("scopes", "scope"), ("scope-array", "scp")):
+        def grant(value):
+            return token(**{claim: value.split() if claim == "scp" else value})
+
+        with running([str(args.server), mode], directory / f"alternatives-{mode}.log", 19001):
+            with gateway("alternatives-" + mode):
+                for label, scopes, status in (
+                    ("internal auditor", "orders:read orders:audit", 200),
+                    ("external auditor", "orders:read orders:external-audit", 200),
+                    ("missing alternative", "orders:read", 403),
+                    ("missing mandatory scope", "orders:external-audit", 403),
+                ):
+                    check(f"{mode} alternative route {label}", status, grant(scopes), path=audit,
+                          user="alice" if status == 200 else None,
+                          extra={"x-required-any-scopes": "orders:read"})
+                check(f"{mode} alternatives remain tenant scoped", 403, grant("orders:read orders:audit"),
+                      path="/tenants/other/orders/2/audit")
+            audit_context["required_any_scopes"] = "orders:audit  orders:external-audit"
+            with gateway("invalid-alternatives-" + mode):
+                check(f"{mode} rejects malformed route alternatives", 503, grant("orders:read orders:audit"), path=audit)
+            audit_context["required_any_scopes"] = "orders:audit orders:external-audit"
     record_envoy_denials(logs, cases, denials)
     return cases
 

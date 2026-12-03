@@ -56,3 +56,12 @@ pub fn OAuthScopes::contains_all(
 ) -> Bool {
   required.tokens.keys().all(token => self.contains(token))
 }
+
+///|
+/// Return whether any complete, case-sensitive candidate token is granted.
+pub fn OAuthScopes::contains_any(
+  self : OAuthScopes,
+  candidates : OAuthScopes,
+) -> Bool {
+  candidates.tokens.keys().any(token => self.contains(token))
+}

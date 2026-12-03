@@ -189,7 +189,7 @@ async fn main {
         scoped_order_policy,
         payload_key="orders",
         allowed_claims=["sub", "tenant", "scope"],
-        allowed_context_keys=["required_scopes"],
+        allowed_context_keys=["required_scopes", "required_any_scopes"],
         allowed_headers=[],
         identity_headers~,
       ).without_upstream_authorization()
@@ -199,7 +199,7 @@ async fn main {
         payload_key="orders",
         string_claims=["sub", "tenant"],
         string_list_claims=["scp"],
-        allowed_context_keys=["required_scopes"],
+        allowed_context_keys=["required_scopes", "required_any_scopes"],
         allowed_headers=[],
         identity_headers~,
       ).without_upstream_authorization()

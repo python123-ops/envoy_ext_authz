@@ -7,6 +7,26 @@ fn invalid_oauth_scope(value : String) -> Bool {
 }
 
 ///|
+test "alternative scopes match complete tokens from either input representation" {
+  let alternatives = @envoy_ext_authz.OAuthScopes::parse(
+    "orders:audit orders:external-audit",
+  )
+  for
+    grant in [
+      "orders:audit", "orders:external-audit", "orders:read orders:audit",
+    ] {
+    assert_true(
+      @envoy_ext_authz.OAuthScopes::parse(grant).contains_any(alternatives),
+    )
+  }
+  let other = @envoy_ext_authz.OAuthScopes::from_tokens([
+    "orders:*", "orders:Audit", "orders:auditor",
+  ])
+  assert_false(other.contains_any(alternatives))
+  assert_false(alternatives.contains_any(other))
+}
+
+///|
 test "array scope grants keep token boundaries and are independent of the caller's array" {
   let input = ["orders:read", "a,b", "a+b", "orders:read", "Orders:Audit"]
   let grant = @envoy_ext_authz.OAuthScopes::from_tokens(input)

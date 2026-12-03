@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.22` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.22 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.22` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.23` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.23 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.23` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -193,6 +193,26 @@ fn scopes_allow(granted : String, required : @authz.OAuthScopes) -> Bool {
 部署方可在装载静态权限配置时调用 `OAuthScopes::parse`，将结果复用于多个请求。单项检查用 `contains("orders:read")`。权限名区分大小写，多个权限用一个 ASCII 空格分隔。顺序和重复项不影响结果。`orders:read.all`、`orders:Read` 和 `orders:*` 均不授予 `orders:read`。空串、多余空格或非法字符会产生 `OAuthScopeError`。[RFC 6749 §3.3](https://datatracker.ietf.org/doc/html/rfc6749#section-3.3)
 
 运行 `moon run examples/server --target native -- scopes`。沿用上一节的 JWT 过滤器及元数据转发设置，在业务网关的 `route_config.virtual_hosts` 中用随附虚拟主机替换原有的 `orders.example.test` 条目。对 `GET /tenants/acme/orders/1/audit`，持有正确租户和两项权限的用户获准；缺少任一权限返回 403。已授权租户的合法请求若携带语法有效的 scope，而路由缺少 `required_scopes` 或配置语法有误，示例报告服务故障，网关返回 503。
+
+### 同一路由允许两种审计权限
+
+如果内部审计员和外部审计员都可以查看订单审计记录，在审计路由的 `check_settings.context_extensions` 中配置：
+
+```yaml
+context_extensions:
+  required_scopes: "orders:read"
+  required_any_scopes: "orders:audit orders:external-audit"
+```
+
+令牌必须具备 `orders:read`，并且至少具备一项列出的审计权限。SDK 提供 `OAuthScopes::contains_any` 做区分大小写的完整权限名匹配。业务策略可与原有的 `contains_all` 组合使用。
+
+```moonbit
+fn can_audit(granted : @authz.OAuthScopes, mandatory : @authz.OAuthScopes, alternatives : @authz.OAuthScopes) -> Bool {
+  granted.contains_all(mandatory) && granted.contains_any(alternatives)
+}
+```
+
+`scopes` 和 `scope-array` 示例都支持这项配置。省略 `required_any_scopes` 时只检查必需权限；配置了该字段但列表为空或语法无效时，对已确认本租户身份且持有合法权限列表的请求返回 503。客户端缺少任一组所需权限时返回 403。[订单策略](examples/server/policy.mbt)
 
 ### 接入使用 `scp` 数组的签发方
 
@@ -546,6 +566,8 @@ rc.20 在 Envoy 1.40.2 上通过了 213 个场景。新增的 10 次订单请求
 rc.21 在 Envoy 1.40.2 上通过了 225 个场景。新增的 12 次请求中，读取订单详情和审计记录各成功一次，两次均向上游传递了确认的身份并移除了原始凭据。其余请求均在网关终止：权限不满足或跨租户返回 403，签名无效返回 401，路由缺少权限配置返回 503。本次验收使用本地签发的测试 JWT。[rc.21 联调结果](verification/jwt-scope-array-results.json)
 
 rc.22 在 Envoy 1.40.2 上通过了 233 个场景。新增的 8 次会话请求中，只有 Alice 的唯一有效会话到达上游。上游收到确认的用户身份和订单引用，Cookie 和 Authorization 头的数量均为零。6 次凭据缺失或无效返回 401，Bob 的有效会话因缺少订单权限返回 403。[rc.22 联调结果](verification/session-cookie-results.json)
+
+rc.23 在 Envoy 1.40.2 上通过了 245 个场景。新增的 12 次审计请求分别使用字符串和数组声明。持有必需权限和任一审计权限的 4 次请求到达上游，缺少权限或跨租户的 6 次请求返回 403，候选权限配置错误的 2 次请求返回 503。[rc.23 联调结果](verification/alternative-scope-results.json)
 
 ## 性能复现
 

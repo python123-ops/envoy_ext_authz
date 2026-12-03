@@ -180,6 +180,12 @@ fn check_order_scopes(
   let required = @authz.OAuthScopes::parse(requirement) catch {
     _ => return Unavailable
   }
+  if attributes.route_context.get("required_any_scopes") is Some(value) {
+    let alternatives = @authz.OAuthScopes::parse(value) catch {
+      _ => return Unavailable
+    }
+    guard granted.contains_any(alternatives) else { return Deny(403) }
+  }
   guard granted.contains_all(required) else { return Deny(403) }
   Allow([("x-authenticated-user", user)])
 }
