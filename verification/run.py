@@ -1383,7 +1383,8 @@ def verify_credentials(args, tmp, envoy):
     class CredentialUpstream(Upstream):
         def do_GET(self):
             counts = {name: len(self.headers.get_all(name, [])) for name in credential_headers}
-            observations.append((counts, self.headers.get_all("x-order-reference", [])))
+            observations.append((counts, self.headers.get_all("x-order-reference", []),
+                                 len(self.headers.get_all("api-key", []))))
             super().do_GET()
 
     with business_upstream(0, CredentialUpstream) as upstream:
@@ -1394,13 +1395,17 @@ def verify_credentials(args, tmp, envoy):
         config_path = tmp / "credential-headers.yaml"
         config_path.write_text(yaml.safe_dump(config))
 
-        def allowed(name, request_headers, count, references):
+        def allowed(name, request_headers, count, references, *, api_keys=None):
             before = len(observations)
             case = verify_request(upstream, name, 200, headers=request_headers,
                                   user="alice", upstream_authorization=bool(count))
             if len(observations) != before + 1:
                 raise AssertionError(f"{name}: missing upstream header observation")
-            observed, public_references = observations[-1]
+            observed, public_references, observed_keys = observations[-1]
+            if api_keys is not None:
+                if observed_keys != api_keys:
+                    raise AssertionError(f"{name}: upstream api-key count {observed_keys}")
+                case["upstream_api_key_count"] = observed_keys
             if observed != dict.fromkeys(credential_headers, count):
                 raise AssertionError(f"{name}: unexpected credential header counts {observed}")
             if public_references != references:
@@ -1408,12 +1413,24 @@ def verify_credentials(args, tmp, envoy):
             cases.append({**case, "upstream_credential_header_counts": observed,
                           "upstream_order_references": public_references})
 
-        for mode in ("simple", "credentials", "session"):
+        for mode in ("simple", "credentials", "session", "api-key"):
             with ExitStack() as processes:
                 processes.enter_context(running([str(args.server), mode], tmp / f"headers-{mode}.log", 19001))
                 processes.enter_context(running(envoy + [str(config_path)], tmp / f"headers-envoy-{mode}.log", 19000))
                 if mode == "simple":
                     allowed("simple control forwards all four credential headers", headers, 1, [marker])
+                    allowed("unconfigured service forwards api-key", {**headers, "Api-Key": "fixture-key"},
+                            1, [marker], api_keys=1)
+                    continue
+                if mode == "api-key":
+                    allowed("api-key alone authenticates and is consumed", {"Api-Key": "alice-demo"},
+                            0, [], api_keys=0)
+                    allowed("api-key policy removes both key headers and retains order reference",
+                            {**headers, "X-Api-Key": "bob-demo", "Api-Key": "alice-demo"}, 0, [marker], api_keys=0)
+                    cases.append(verify_request(upstream, "x-api-key cannot replace selected api-key", 401,
+                                                headers=headers))
+                    cases.append(verify_request(upstream, "api-key subject still needs order access", 403,
+                                                headers={**headers, "Api-Key": "bob-demo"}))
                     continue
                 if mode == "session":
                     allowed("session cookie authenticates and credentials are consumed", {
@@ -1436,6 +1453,8 @@ def verify_credentials(args, tmp, envoy):
                     continue
                 allowed("API key policy removes all four credentials and retains order reference", headers, 0, [marker])
                 allowed("API key alone authenticates and is consumed", {"X-Api-Key": "alice-demo"}, 0, [])
+                allowed("x-api-key policy also removes unselected api-key", {**headers, "Api-Key": "bob-demo"},
+                        0, [marker], api_keys=0)
                 cases.extend([
                     verify_request(upstream, "other credentials cannot replace a missing API key", 401,
                                    headers={k: v for k, v in headers.items() if k != "X-Api-Key"}),

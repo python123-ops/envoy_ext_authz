@@ -161,14 +161,16 @@ async fn main {
         allowed_headers=["cookie"],
         identity_headers~,
       ).without_upstream_credentials(["cookie", "authorization"])
-    [_, "credentials"] =>
+    [_, mode] if mode == "credentials" || mode == "api-key" => {
+      let header = if mode == "api-key" { "api-key" } else { "x-api-key" }
       @authz.Service::new(
-        api_key_policy,
-        allowed_headers=["x-api-key"],
+        request => api_key_policy(request, header),
+        allowed_headers=[header],
         identity_headers~,
       ).without_upstream_credentials([
-        "authorization", "cookie", "x-api-key", "x-orders-token",
+        "authorization", "cookie", "x-api-key", "x-orders-token", "api-key",
       ])
+    }
     [_, "tenant"] =>
       @authz.Service::new(tenant_policy(), allowed_headers~, identity_headers~)
     [_, "route"] =>
@@ -271,7 +273,7 @@ async fn main {
       ).without_upstream_authorization()
     _ =>
       fail(
-        "Usage: server simple | trace | bearer | bearer-no-store | problems | session | credentials | tenant | async | route | principal | jwt | scopes | scope-array | roles | recent-auth | recent-mfa | order-access | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
+        "Usage: server simple | trace | bearer | bearer-no-store | problems | session | credentials | api-key | tenant | async | route | principal | jwt | scopes | scope-array | roles | recent-auth | recent-mfa | order-access | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
       )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)

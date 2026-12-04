@@ -115,6 +115,9 @@ test "credential header grammar, reserved prefixes, and identity conflicts match
       "",
       "Authorization",
       "Cookie",
+      "Api-Key",
+      "api_key",
+      "order-api-key",
       "proxy-authorization",
       "set-cookie",
       "host",
@@ -176,14 +179,18 @@ test "sixteen distinct custom credentials fit alongside built-ins across configu
   let all_sync = selected.without_upstream_credentials([
     "authorization",
     "cookie",
+    "api-key",
+    "api-key",
     names[0],
   ])
   let all_async = pending
     .without_upstream_authorization()
-    .without_upstream_credentials(names + ["cookie", "authorization"] + names)
+    .without_upstream_credentials(
+      names + ["cookie", "api-key", "authorization"] + names,
+    )
   assert_eq(
     all_sync.check(credential_request),
-    allow_with_removals(names + ["authorization", "cookie"]),
+    allow_with_removals(names + ["authorization", "cookie", "api-key"]),
   )
   let extra = "x-next-api-key"
   assert_true(

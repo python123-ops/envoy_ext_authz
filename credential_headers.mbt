@@ -47,7 +47,7 @@ fn ServiceConfig::without_upstream_credentials(
     if selected.contains(name) {
       continue
     }
-    if name != "authorization" && name != "cookie" {
+    if !(name is ("authorization" | "cookie" | "api-key")) {
       guard custom_credential_header(name) else { raise InvalidHeaderName }
       guard custom_count < 16 else { raise TooManyCustomHeaders }
       custom_count += 1
@@ -59,7 +59,7 @@ fn ServiceConfig::without_upstream_credentials(
 
 ///|
 /// Remove the named credentials before forwarding allowed requests upstream.
-/// Accepts authorization, cookie, and up to 16 distinct lowercase x- headers
+/// Accepts authorization, cookie, api-key, and up to 16 distinct lowercase x- headers
 /// ending in -token or -api-key. Custom names use hyphen-separated ASCII
 /// alphanumeric segments and have a 128-character limit. Envoy's x-envoy- and
 /// x-forwarded- prefixes and declared identity headers are reserved.
