@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.30` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.30 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.30` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.31` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.31 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.31` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -531,10 +531,11 @@ fn observe_orders(service : @authz.Service) -> (@authz.Service, @authz.CheckMetr
 |---|---|
 | `envoy_ext_authz_checks_total{outcome="…"}` | 每次结束的 SDK 检查计入一项。放行、401、403 对应 `allowed`、`unauthenticated`、`forbidden`。输入错误、输入超限、无效策略输出、策略不可用和异步取消分别对应 `invalid_request`、`request_too_large`、`invalid_decision`、`policy_unavailable`、`cancelled`。 |
 | `envoy_ext_authz_checks_in_flight` | 已进入 SDK、尚未结束的检查数，含正在等待后端的异步策略。 |
+| `envoy_ext_authz_checks_in_flight_peak` | 同一 `CheckMetrics` 实例自创建以来同时执行的最大检查数，对应快照的 `peak_in_flight`。 |
 
-这两项统计覆盖 `Service::check` 和 `AsyncService::check`。网关提前拒绝、服务未就绪、gRPC 消息在传输层超限、并发名额耗尽等情况，可结合 Envoy 指标和访问日志定位。已开始的异步策略在等待时被取消会计入 `cancelled`。如果策略一直同步运行并在超时后返回，SDK 记录策略结果，网关仍可能返回 503。指标只使用固定的结果标签，路径、租户、用户、请求头和错误详情均不会进入时间序列。[Envoy 过滤器统计](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_authz_filter#statistics)
+这些统计覆盖 `Service::check` 和 `AsyncService::check`。网关提前拒绝、服务未就绪、gRPC 消息在传输层超限、并发名额耗尽等情况，可结合 Envoy 指标和访问日志定位。已开始的异步策略在等待时被取消会计入 `cancelled`。如果策略一直同步运行并在超时后返回，SDK 记录策略结果，网关仍可能返回 503。指标只使用固定的结果标签，路径、租户、用户、请求头和错误详情均不会进入时间序列。[Envoy 过滤器统计](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_authz_filter#statistics)
 
-运行 `moon run examples/server --target native -- metrics`，再在另一个终端运行 `curl -fsS http://127.0.0.1:19006/metrics`。示例在独立的回环端口暴露指标，gRPC 鉴权仍监听 19001。经示例网关读取订单可观察放行和拒绝计数，请求 `/maintenance` 可观察策略故障。采集指标本身不触发鉴权。[指标端点示例](examples/server/metrics.mbt) · [Prometheus 文本格式](https://prometheus.io/docs/instrumenting/exposition_formats/)
+运行 `moon run examples/server --target native -- metrics`，再在另一个终端运行 `curl -fsS http://127.0.0.1:19006/metrics`。示例在独立的回环端口暴露指标，gRPC 鉴权仍监听 19001。经示例网关读取订单可观察放行和拒绝计数，请求 `/maintenance` 可观察策略故障。采集指标本身不触发鉴权。异步目录示例使用 `moon run examples/server --target native -- async --metrics` 开启同一指标端点。两次采集之间即使所有检查都已结束，峰值仍然保留。[指标端点示例](examples/server/metrics.mbt) · [Prometheus 文本格式](https://prometheus.io/docs/instrumenting/exposition_formats/)
 
 ## 将鉴权事件关联到分布式追踪
 
@@ -626,6 +627,8 @@ rc.28 在 Envoy 1.40.2 上通过了 277 个场景。新增的 11 次近期多因
 rc.29 在 Envoy 1.40.2 上通过了 283 个场景。对照服务将 `api-key` 转发到上游；启用凭据清理的三个获准请求中，上游收到的 `api-key` 均为零。缺少指定密钥头返回 401，用户无订单权限返回 403，两次请求均未到达上游。[rc.29 联调结果](verification/api-key-results.json)
 
 rc.30 在 Envoy 1.40.2 上通过了 288 个场景。新增的五次双凭据请求中，只有同一获准用户的两项有效凭据通过检查，上游收到用户身份，两种凭据头的数量均为零。缺少任一凭据或身份不一致返回 401，有效用户无订单权限返回 403。[rc.30 联调结果](verification/consumed-credentials-results.json)
+
+rc.31 在 Envoy 1.40.2 上通过了 290 个场景。两项授权检查同时等待权限目录时，当前并发和峰值均为 2；请求全部完成后，当前并发回到 0，峰值仍为 2。[rc.31 联调结果](verification/peak-in-flight-results.json)
 
 ## 性能复现
 

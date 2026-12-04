@@ -110,6 +110,7 @@ async test "shared metrics track suspended checks, backend failures and structur
       let after_cancel = metrics.snapshot()
       assert_eq(after_cancel.cancelled, 1UL)
       assert_eq(after_cancel.in_flight, 1UL)
+      assert_eq(after_cancel.peak_in_flight, 2UL)
       assert_eq(after_cancel.allowed, 0UL)
       assert_eq(after_cancel.policy_unavailable, 0UL)
       assert_eq(sync.check(bearer_request), plain_403)

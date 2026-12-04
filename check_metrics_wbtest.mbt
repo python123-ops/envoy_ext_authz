@@ -10,24 +10,27 @@ test "metrics handles share updates and snapshots retain their previous values" 
   shared.finish(CheckCancelled)
   metrics.finish(CheckAllowed)
   assert_eq(initial.in_flight, 0UL)
+  assert_eq(initial.peak_in_flight, 0UL)
   assert_eq(both.in_flight, 2UL)
   assert_eq(both.cancelled, 0UL)
   assert_eq(both.allowed, 0UL)
   let completed = shared.snapshot()
   assert_eq(completed.in_flight, 0UL)
+  assert_eq(completed.peak_in_flight, 2UL)
+  assert_eq(fresh.snapshot().peak_in_flight, 0UL)
   assert_eq(completed.cancelled, 1UL)
   assert_eq(completed.allowed, 1UL)
   assert_eq(fresh.snapshot().allowed, 0UL)
 }
 
 ///|
-test "an unused handle exports zero for all nine series" {
+test "an unused handle exports zero for all ten series" {
   let samples = CheckMetrics::new()
     .prometheus_text()
     .split("\n")
     .filter(line => !line.is_empty() && !line.has_prefix("#"))
     .collect()
-  assert_eq(samples.length(), 9)
+  assert_eq(samples.length(), 10)
   for sample in samples {
     assert_true(sample.has_suffix(" 0"))
   }
@@ -78,6 +81,9 @@ test "Prometheus export preserves exact unsigned counts and fixed outcome series
     #|# HELP envoy_ext_authz_checks_in_flight SDK authorization checks currently executing.
     #|# TYPE envoy_ext_authz_checks_in_flight gauge
     #|envoy_ext_authz_checks_in_flight 1
+    #|# HELP envoy_ext_authz_checks_in_flight_peak Maximum concurrent SDK authorization checks observed by this metrics handle.
+    #|# TYPE envoy_ext_authz_checks_in_flight_peak gauge
+    #|envoy_ext_authz_checks_in_flight_peak 1
     #|
   assert_eq(metrics.prometheus_text(), expected)
 }

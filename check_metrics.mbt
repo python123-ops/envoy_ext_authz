@@ -22,6 +22,7 @@ pub struct CheckMetricsSnapshot {
   policy_unavailable : UInt64
   cancelled : UInt64
   in_flight : UInt64
+  peak_in_flight : UInt64
 }
 
 ///|
@@ -36,6 +37,7 @@ pub struct CheckMetrics {
   priv mut policy_unavailable : UInt64
   priv mut cancelled : UInt64
   priv mut in_flight : UInt64
+  priv mut peak_in_flight : UInt64
 }
 
 ///|
@@ -51,12 +53,16 @@ pub fn CheckMetrics::new() -> CheckMetrics {
     policy_unavailable: 0UL,
     cancelled: 0UL,
     in_flight: 0UL,
+    peak_in_flight: 0UL,
   }
 }
 
 ///|
 fn CheckMetrics::begin(self : CheckMetrics) -> Unit {
   self.in_flight += 1UL
+  if self.in_flight > self.peak_in_flight {
+    self.peak_in_flight = self.in_flight
+  }
 }
 
 ///|
@@ -87,6 +93,7 @@ pub fn CheckMetrics::snapshot(self : CheckMetrics) -> CheckMetricsSnapshot {
     policy_unavailable: self.policy_unavailable,
     cancelled: self.cancelled,
     in_flight: self.in_flight,
+    peak_in_flight: self.peak_in_flight,
   }
 }
 
@@ -108,6 +115,9 @@ pub fn CheckMetrics::prometheus_text(self : CheckMetrics) -> String {
     $|# HELP envoy_ext_authz_checks_in_flight SDK authorization checks currently executing.
     $|# TYPE envoy_ext_authz_checks_in_flight gauge
     $|envoy_ext_authz_checks_in_flight \{s.in_flight}
+    $|# HELP envoy_ext_authz_checks_in_flight_peak Maximum concurrent SDK authorization checks observed by this metrics handle.
+    $|# TYPE envoy_ext_authz_checks_in_flight_peak gauge
+    $|envoy_ext_authz_checks_in_flight_peak \{s.peak_in_flight}
     $|
   )
 }

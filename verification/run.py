@@ -205,6 +205,14 @@ def verify_request(upstream, name, expected, *, path=ORDER, headers=HEADERS, use
 
 def verify_async(upstream):
     cases = []
+    def check_concurrency(name, current, peak):
+        response, body = fetch_metrics("/metrics")
+        lines = body.decode("utf-8").splitlines()
+        if response.status != 200 or any(lines.count(f"{metric} {value}") != 1 for metric, value in [
+            ("envoy_ext_authz_checks_in_flight", current), ("envoy_ext_authz_checks_in_flight_peak", peak),
+        ]):
+            raise AssertionError(f"{name}: expected current={current}, peak={peak}")
+        cases.append({"case": name, "in_flight": current, "peak_in_flight": peak})
     with permission_directory() as directory:
         cases.append(verify_request(upstream, "unauthenticated request skips directory", 401, headers={}))
         if directory.lookups:
@@ -240,6 +248,7 @@ def verify_async(upstream):
                     raise AssertionError("second policy did not reach permission directory")
                 calls_at_capacity = len(directory.lookups)
                 cases.append(verify_request(upstream, "async policy at capacity", 503))
+                check_concurrency("two admitted checks reach the concurrency peak", 2, 2)
                 if len(directory.lookups) != calls_at_capacity:
                     raise AssertionError("overloaded request reached permission directory")
             finally:
@@ -252,6 +261,7 @@ def verify_async(upstream):
             raise AssertionError("wrong number of concurrent requests reached the upstream")
         cases.append({"case": "suspended and independent authorizations", "http": 200,
                       "upstream_requests": 3})
+        check_concurrency("concurrency peak survives completed checks", 0, 2)
 
         directory.release_alice.clear()
         try:
@@ -1283,6 +1293,16 @@ def verify_checkpoint(args, tmp, upstream, envoy):
     return cases
 
 
+def fetch_metrics(path, method="GET"):
+    conn = http.client.HTTPConnection("127.0.0.1", 19006, timeout=3)
+    try:
+        conn.request(method, path)
+        response = conn.getresponse()
+        return response, response.read()
+    finally:
+        conn.close()
+
+
 def verify_metrics(args, tmp, upstream, envoy):
     counter = "envoy_ext_authz_checks_total"
     gauge = "envoy_ext_authz_checks_in_flight"
@@ -1290,21 +1310,13 @@ def verify_metrics(args, tmp, upstream, envoy):
                 "invalid_decision", "policy_unavailable", "cancelled")
     series = {f'{counter}{{outcome="{outcome}"}}': outcome for outcome in outcomes}
     series[gauge] = "in_flight"
+    series[gauge + "_peak"] = "peak_in_flight"
     marker = "metrics-probe-4ec7"
     host = "metrics-client.example.test"
     common = {"Host": host, "x-request-reference": marker, "x-authenticated-user": "metrics-forged-user"}
 
-    def fetch(path, method="GET"):
-        conn = http.client.HTTPConnection("127.0.0.1", 19006, timeout=3)
-        try:
-            conn.request(method, path)
-            response = conn.getresponse()
-            return response, response.read()
-        finally:
-            conn.close()
-
     def scrape():
-        response, body = fetch("/metrics")
+        response, body = fetch_metrics("/metrics")
         headers = response.headers
         if (response.status != 200 or len(headers.get_all("Content-Type", [])) != 1
                 or headers.get_content_type() != "text/plain" or headers.get_param("version") != "0.0.4"
@@ -1316,7 +1328,7 @@ def verify_metrics(args, tmp, upstream, envoy):
             raise AssertionError("metrics exposed identifying request data")
         lines = text.splitlines()
         if (not text.endswith("\n") or f"# TYPE {counter} counter" not in lines
-                or f"# TYPE {gauge} gauge" not in lines):
+                or f"# TYPE {gauge} gauge" not in lines or f"# TYPE {gauge}_peak gauge" not in lines):
             raise AssertionError("metrics: missing counter/gauge type or final newline")
         values = {}
         for line in lines:
@@ -1347,17 +1359,17 @@ def verify_metrics(args, tmp, upstream, envoy):
                                       headers={**auth, **common}, user="alice" if status == 200 else None,
                                       upstream_authorization=False if status == 200 else None)
                 current = scrape()
-                if current != {**previous, outcome: previous[outcome] + 1}:
+                if current != {**previous, outcome: previous[outcome] + 1, "peak_in_flight": 1}:
                     raise AssertionError(f"metrics: unexpected counter changes for {outcome}")
                 cases.append({**case, "outcome": outcome, "counter_before": previous[outcome],
                               "counter_after": current[outcome], "checks_in_flight": current["in_flight"]})
                 previous = current
 
             before = upstream.requests
-            response, _ = fetch("/unknown")
+            response, _ = fetch_metrics("/unknown")
             if response.status != 404:
                 raise AssertionError(f"metrics: unknown path returned {response.status}")
-            method_response, _ = fetch("/metrics", "POST")
+            method_response, _ = fetch_metrics("/metrics", "POST")
             if method_response.status != 405 or method_response.headers.get_all("Allow", []) != ["GET"]:
                 raise AssertionError("metrics: POST must return HTTP 405 with Allow: GET")
             after = scrape()
@@ -1658,7 +1670,8 @@ def verify(args, tmp, upstream):
     measurements = {}
     for mode in ("simple", "tenant", "async", "route", "bearer"):
         log = tmp / (mode + "-envoy.log")
-        with running([str(args.server), mode], tmp / (mode + "-authz.log"), 19001) as authz:
+        command = [str(args.server), mode] + (["--metrics"] if mode == "async" else [])
+        with running(command, tmp / (mode + "-authz.log"), 19001) as authz:
             if mode == "route":
                 cases.extend(verify_route(upstream, envoy, tmp))
                 continue

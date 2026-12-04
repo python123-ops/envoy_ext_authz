@@ -95,6 +95,7 @@ pub struct CheckMetricsSnapshot {
   policy_unavailable : UInt64
   cancelled : UInt64
   in_flight : UInt64
+  peak_in_flight : UInt64
 }
 
 pub(all) enum Decision {

@@ -42,3 +42,11 @@ async fn check_directory(user : String, tenant : String) -> @authz.Decision {
     Deny(403)
   }
 }
+
+///|
+async fn serve_directory(service : @authz.AsyncService) -> Unit {
+  @transport.new_async_server(service, policy_timeout_ms=350, max_in_flight=2).serve(
+    host="127.0.0.1",
+    port=19001,
+  )
+}

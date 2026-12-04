@@ -58,16 +58,21 @@ async fn main {
     @transport.new_server(service).serve(host="127.0.0.1", port=19001, tls~)
     return
   }
-  if args is [_, "async"] {
+  if args is [_, "async"] || args is [_, "async", "--metrics"] {
     let service = @authz.AsyncService::new(
       directory_policy,
       allowed_headers~,
       identity_headers~,
     )
-    @transport.new_async_server(service, policy_timeout_ms=350, max_in_flight=2).serve(
-      host="127.0.0.1",
-      port=19001,
-    )
+    if args is [_, _, "--metrics"] {
+      let metrics = @authz.CheckMetrics::new()
+      @async.any([
+        () => serve_directory(service.with_metrics(metrics)),
+        () => serve_metrics(metrics),
+      ])
+    } else {
+      serve_directory(service)
+    }
     return
   }
   if args is [_, "reload"] {
