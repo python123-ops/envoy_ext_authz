@@ -33,6 +33,13 @@ async test "JWT field callbacks preserve selection, order, and empty lists" {
       fields.string_list("sub") is None else {
       return @envoy_ext_authz.Decision::Unavailable
     }
+    guard fields.string_list_contains("roles", "reader") ==
+      (fields.string_list("roles") == Some(["reader", "audit", "reader"])) &&
+      !fields.string_list_contains("roles", "Reader") &&
+      !fields.string_list_contains("roles", "read") &&
+      !fields.string_list_contains("sub", "alice") else {
+      return @envoy_ext_authz.Decision::Unavailable
+    }
     match fields.string_list("roles") {
       Some(items) if items == ["reader", "audit", "reader"] => {
         items[0] = "changed"

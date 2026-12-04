@@ -54,6 +54,17 @@ pub fn JwtFields::string_list(
 }
 
 ///|
+/// Match a complete, case-sensitive element in a selected string-list claim.
+/// Missing claims and values of another type have no matching element.
+pub fn JwtFields::string_list_contains(
+  self : JwtFields,
+  name : String,
+  value : String,
+) -> Bool {
+  self.lists.get(name) is Some(items) && items.contains(value)
+}
+
+///|
 // map<string, message> appears in both Metadata and google.protobuf.Struct.
 // Inspect keys first: map entry fields may be in either order, and values
 // outside the selection can contain arbitrary nested protobuf messages.

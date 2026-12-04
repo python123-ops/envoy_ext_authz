@@ -212,10 +212,13 @@ async fn main {
         allowed_headers=[],
         identity_headers~,
       ).without_upstream_authorization()
-    [_, "recent-auth"] =>
+    [_, mode] if mode == "recent-auth" || mode == "recent-mfa" =>
       @authz.Service::with_jwt_fields(
         (request, _, fields) => {
-          guard fields.authenticated_within(
+          guard (
+              mode == "recent-auth" || fields.string_list_contains("amr", "mfa")
+            ) &&
+            fields.authenticated_within(
               now_seconds=@env.now() / 1000UL,
               max_age_seconds=300UL,
             ) &&
@@ -231,7 +234,7 @@ async fn main {
         },
         payload_key="orders",
         string_claims=["sub", "tenant"],
-        string_list_claims=[],
+        string_list_claims=if mode == "recent-mfa" { ["amr"] } else { [] },
         number_claims=["auth_time"],
         allowed_headers=[],
         identity_headers~,
@@ -268,7 +271,7 @@ async fn main {
       ).without_upstream_authorization()
     _ =>
       fail(
-        "Usage: server simple | trace | bearer | bearer-no-store | problems | session | credentials | tenant | async | route | principal | jwt | scopes | scope-array | roles | recent-auth | order-access | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
+        "Usage: server simple | trace | bearer | bearer-no-store | problems | session | credentials | tenant | async | route | principal | jwt | scopes | scope-array | roles | recent-auth | recent-mfa | order-access | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
       )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)

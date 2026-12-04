@@ -997,6 +997,25 @@ def verify_recent_auth(args, directory, upstream, envoy, key, valid):
     return cases
 
 
+def verify_recent_mfa(args, directory, upstream, envoy, key, valid):
+    cases = []
+    with signed_claim_checks(args, directory, upstream, envoy, key, "recent-mfa", cases) as check:
+        now = int(time.time())
+        recent = {**valid, "auth_time": now - 30}
+        verified = {**recent, "amr": ["pwd", "mfa"]}
+        check("recent MFA grants tenant order read", 200, verified, user="alice")
+        for label, methods in (("password alone", ["pwd"]), ("uppercase marker", ["MFA"]),
+                               ("scalar", "mfa"), ("mixed types", ["mfa", 1]),
+                               ("method count alone", ["pwd", "otp"])):
+            check("recent MFA rejects " + label, 403, {**recent, "amr": methods})
+        check("recent MFA requires signed methods", 403, recent, headers={"x-amr": "mfa"})
+        check("recent MFA requires authentication time", 403, {**valid, "amr": ["mfa"]})
+        check("recent MFA expires", 403, {**verified, "auth_time": now - 600})
+        check("recent MFA enforces tenant isolation", 403, verified, path="/tenants/other/orders/2")
+        check("recent MFA requires a verified signature", 401, verified, corrupt_signature=True)
+    return cases
+
+
 def is_reload_ack(line):
     return line.partition(b" ")[0] in (b"applied", b"rejected", b"current", b"stale")
 
@@ -1698,6 +1717,7 @@ def verify(args, tmp, upstream):
     cases.extend(verify_trace_context(args, tmp, upstream, envoy))
     cases.extend(verify_jwt_booleans(args, jwt_directory, upstream, envoy, key, valid))
     cases.extend(verify_recent_auth(args, jwt_directory, upstream, envoy, key, valid))
+    cases.extend(verify_recent_mfa(args, jwt_directory, upstream, envoy, key, valid))
     if args.samples:
         config = yaml.safe_load(CONFIG.read_text())
         manager = http_manager(config)

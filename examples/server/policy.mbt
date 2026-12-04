@@ -198,8 +198,7 @@ fn role_order_policy(
 ) -> @authz.Decision {
   guard jwt_order_user(request, fields.string("sub"), fields.string("tenant"))
     is Some(user) &&
-    fields.string_list("roles") is Some(roles) &&
-    roles.contains("orders-reader") else {
+    fields.string_list_contains("roles", "orders-reader") else {
     return Deny(403)
   }
   Allow([("x-authenticated-user", user)])

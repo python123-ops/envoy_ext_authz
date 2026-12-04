@@ -110,6 +110,7 @@ pub fn JwtFields::boolean(Self, String) -> Bool?
 pub fn JwtFields::number(Self, String) -> Double?
 pub fn JwtFields::string(Self, String) -> String?
 pub fn JwtFields::string_list(Self, String) -> Array[String]?
+pub fn JwtFields::string_list_contains(Self, String, String) -> Bool
 
 pub struct OAuthScopes {
   // private fields

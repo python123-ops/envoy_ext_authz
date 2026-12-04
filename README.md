@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.27` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.27 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.27` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.28` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.28 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.28` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -160,8 +160,7 @@ fn jwt_order_service(
 
 ```moonbit
 fn has_order_reader(fields : @authz.JwtFields) -> Bool {
-  guard fields.string_list("roles") is Some(roles) else { return false }
-  roles.contains("orders-reader")
+  fields.string_list_contains("roles", "orders-reader")
 }
 ```
 
@@ -196,6 +195,19 @@ fn authenticated_within_five_minutes(fields : @authz.JwtFields, now_seconds : UI
 传入服务端时钟的 Unix 整秒和允许的最大间隔。窗口包含两端，零秒窗口只接受当前秒。SDK 要求 Envoy 解码后的 `auth_time` 为 0 到 2⁵³−1 范围内的整数。缺失、类型错误、超出范围或晚于服务端时钟时返回 `false`。
 
 使用订单 JWT 网关配置，运行 `moon run examples/server --target native -- recent-auth`。示例按服务端时钟的整秒比较，接受当前秒至 300 秒前（含边界）的认证时间；仍要求主体已识别，且请求路径与令牌租户一致。签发方需要在面向订单 API 的访问令牌中提供此声明。[订单策略](examples/server/main.mbt)
+
+### 要求近期多因素认证
+
+运行 `moon run examples/server --target native -- recent-mfa`，沿用订单 JWT 网关配置。示例要求受信任签发方在同一次用户认证的访问令牌声明中提供 `auth_time` 和 `amr`。策略要求认证发生在最近 300 秒内，并用 `fields.string_list_contains("amr", "mfa")` 检查签发方给出的多因素认证标记。主体与订单租户仍需匹配。[RFC 8176](https://www.rfc-editor.org/rfc/rfc8176.html#section-2)
+
+将 `amr` 加入 `string_list_claims`，将 `auth_time` 加入 `number_claims`，即可在策略回调中使用下面的函数。数组查询区分大小写并匹配完整元素。声明缺失、类型错误或数组混有非字符串时，查询返回 `false`。接入前确认签发方会为符合要求的认证签发 `mfa` 标记。
+
+```moonbit
+fn has_recent_mfa(fields : @authz.JwtFields, now_seconds : UInt64) -> Bool {
+  fields.authenticated_within(now_seconds~, max_age_seconds=300UL) &&
+  fields.string_list_contains("amr", "mfa")
+}
+```
 
 ### 检查路由要求的 OAuth 权限
 
@@ -535,7 +547,7 @@ moon build --target native --release examples/server
 python3 verification/run.py
 ```
 
-最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`trace`、`tenant`、`async`、`route`、`readiness`、`bearer`、`bearer-no-store`、`problems`、`credentials`、`session`、`mtls`、`principal`、`jwt`、`scopes`、`scope-array`、`roles`、`order-access`、`recent-auth`、`reload`、`reload-versioned`、`reload-checkpoint`、`metrics` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19006，以及为管理接口和凭据验收上游随机分配的回环端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
+最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`trace`、`tenant`、`async`、`route`、`readiness`、`bearer`、`bearer-no-store`、`problems`、`credentials`、`session`、`mtls`、`principal`、`jwt`、`scopes`、`scope-array`、`roles`、`order-access`、`recent-auth`、`recent-mfa`、`reload`、`reload-versioned`、`reload-checkpoint`、`metrics` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19006，以及为管理接口和凭据验收上游随机分配的回环端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
 
 `route` 验收使用 `Host: orders.example.test`，会在调整网关配置后重复发送同一请求。`readiness` 验收则启动两个鉴权实例，检查网关识别的健康实例数，以及第一个实例停止接流、退出后订单请求能否到达上游。单独运行 `moon run examples/server --target native -- readiness` 后，在标准输入逐行输入 `ready`、`drain`、`ready` 即可暂停和恢复接流。输入完整一行 `retire` 会永久摘流，之后输入 `ready` 仍保持不就绪。关闭标准输入后示例进程退出。可在 `readiness` 后传入第二个实例的端口。[就绪控制示例](examples/server/readiness.mbt) · [就绪探测验收结果](verification/readiness-results.json)
 
@@ -596,6 +608,8 @@ rc.25 在 Envoy 1.40.2 上通过了 258 个场景。双副本测试中，主实�
 rc.26 在 Envoy 1.40.2 上通过了 263 个场景。启用拒绝响应缓存控制后，GET 的 401、403 和 HEAD 的 401 均携带一条 `Cache-Control: no-store`，正文字节数均为零。两个 401 同时携带 Bearer 认证提示。获准请求到达上游，策略故障返回 503。[rc.26 联调结果](verification/denial-cache-results.json)
 
 rc.27 在 Envoy 1.40.2 上通过了 266 个场景。近期认证示例使用 SDK 的时间窗口检查。签名令牌中的认证时间为负数、2⁵³ 或空值时，网关均返回 403，上游收到零次请求。[rc.27 联调结果](verification/authentication-age-results.json)
+
+rc.28 在 Envoy 1.40.2 上通过了 277 个场景。新增的 11 次近期多因素认证请求中，1 次本租户读取成功，9 次策略拒绝返回 403，1 次签名错误返回 401。上游只收到获准的请求。[rc.28 联调结果](verification/recent-mfa-results.json)
 
 ## 性能复现
 
