@@ -976,6 +976,22 @@ def verify_jwt_booleans(args, directory, upstream, envoy, key, valid):
     return cases
 
 
+def verify_recent_auth(args, directory, upstream, envoy, key, valid):
+    cases = []
+    with signed_claim_checks(args, directory, upstream, envoy, key, "recent-auth", cases) as check:
+        now = int(time.time())
+        recent = {**valid, "auth_time": now - 30}
+        check("recent authentication grants order read", 200, recent, user="alice")
+        for label, value in (("old", now - 600), ("future", now + 600), ("fractional", now - 0.5),
+                             ("string", str(now)), ("boolean", True)):
+            check("recent authentication rejects " + label, 403, {**valid, "auth_time": value})
+        check("issue time cannot replace authentication time", 403, {**valid, "iat": now},
+              headers={"x-auth-time": str(now)})
+        check("recent authentication remains tenant scoped", 403, recent, path="/tenants/other/orders/2")
+        check("recent authentication requires verified signature", 401, recent, corrupt_signature=True)
+    return cases
+
+
 def is_reload_ack(line):
     return line.partition(b" ")[0] in (b"applied", b"rejected", b"current", b"stale")
 
@@ -1667,6 +1683,7 @@ def verify(args, tmp, upstream):
     cases.extend(verify_problem_details(args, tmp, upstream, envoy))
     cases.extend(verify_trace_context(args, tmp, upstream, envoy))
     cases.extend(verify_jwt_booleans(args, jwt_directory, upstream, envoy, key, valid))
+    cases.extend(verify_recent_auth(args, jwt_directory, upstream, envoy, key, valid))
     if args.samples:
         config = yaml.safe_load(CONFIG.read_text())
         manager = http_manager(config)

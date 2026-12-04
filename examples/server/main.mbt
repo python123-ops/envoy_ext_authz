@@ -203,6 +203,30 @@ async fn main {
         allowed_headers=[],
         identity_headers~,
       ).without_upstream_authorization()
+    [_, "recent-auth"] =>
+      @authz.Service::with_jwt_fields(
+        (request, _, fields) => {
+          guard recently_authenticated(
+              fields.number("auth_time"),
+              (@env.now() / 1000UL).to_double(),
+            ) &&
+            jwt_order_user(
+              request,
+              fields.string("sub"),
+              fields.string("tenant"),
+            )
+            is Some(user) else {
+            return Deny(403)
+          }
+          Allow([("x-authenticated-user", user)])
+        },
+        payload_key="orders",
+        string_claims=["sub", "tenant"],
+        string_list_claims=[],
+        number_claims=["auth_time"],
+        allowed_headers=[],
+        identity_headers~,
+      ).without_upstream_authorization()
     [_, "order-access"] =>
       @authz.Service::with_jwt_fields(
         (request, _, fields) => {
@@ -235,7 +259,7 @@ async fn main {
       ).without_upstream_authorization()
     _ =>
       fail(
-        "Usage: server simple | trace | bearer | problems | session | credentials | tenant | async | route | principal | jwt | scopes | scope-array | roles | order-access | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
+        "Usage: server simple | trace | bearer | problems | session | credentials | tenant | async | route | principal | jwt | scopes | scope-array | roles | recent-auth | order-access | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
       )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)

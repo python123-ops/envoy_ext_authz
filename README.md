@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.23` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.23 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.23` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.24` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.24 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.24` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -178,6 +178,22 @@ fn orders_enabled(fields : @authz.JwtFields) -> Bool {
 ```
 
 沿用 JWT 验签和元数据转发配置，运行 `moon run examples/server --target native -- order-access`。策略从已验签的令牌读取账户开关、主体和租户。开关为真且用户有权读取目标租户订单时，网关向上游传递已确认的身份并移除原始凭据。[订单服务](examples/server/main.mbt) · [JWT 过滤器配置](examples/jwt-claims/jwt-authn.yaml)
+
+### 要求用户近期完成认证
+
+订单 API 可以要求签发方在访问令牌中写入最近一次用户认证时间 `auth_time`。它以 Unix 秒表示，令牌刷新时的签发时间 `iat` 不能证明用户刚刚完成认证。[OpenID Connect 对 auth_time 的定义](https://openid.net/specs/openid-connect-core-1_0.html#IDToken)
+
+同步和异步策略都可以在 `with_jwt_fields` 中配置 `number_claims=["auth_time"]`，再通过 `fields.number("auth_time")` 读取。缺失或类型不符返回 `None`。数值保留 Envoy 元数据的双精度浮点表示；需要逐位精确保留的长整数标识应由签发方作为字符串发送。
+
+```moonbit
+fn authenticated_within_five_minutes(fields : @authz.JwtFields, now_seconds : UInt64) -> Bool {
+  guard fields.number("auth_time") is Some(t) else { return false }
+  let now = now_seconds.to_double()
+  t >= 0.0 && t == t.floor() && t <= now && now - t <= 300.0
+}
+```
+
+使用订单 JWT 网关配置，运行 `moon run examples/server --target native -- recent-auth`。示例按服务端时钟的整秒比较，接受当前秒至 300 秒前（含边界）的认证时间；仍要求主体已识别，且请求路径与令牌租户一致。签发方需要在面向订单 API 的访问令牌中提供此声明。[订单策略](examples/server/main.mbt)
 
 ### 检查路由要求的 OAuth 权限
 
@@ -515,7 +531,7 @@ moon build --target native --release examples/server
 python3 verification/run.py
 ```
 
-最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`trace`、`tenant`、`async`、`route`、`readiness`、`bearer`、`problems`、`credentials`、`session`、`mtls`、`principal`、`jwt`、`scopes`、`scope-array`、`roles`、`order-access`、`reload`、`reload-versioned`、`reload-checkpoint`、`metrics` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19006，以及为管理接口和凭据验收上游随机分配的回环端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
+最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`trace`、`tenant`、`async`、`route`、`readiness`、`bearer`、`problems`、`credentials`、`session`、`mtls`、`principal`、`jwt`、`scopes`、`scope-array`、`roles`、`order-access`、`recent-auth`、`reload`、`reload-versioned`、`reload-checkpoint`、`metrics` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19006，以及为管理接口和凭据验收上游随机分配的回环端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
 
 `route` 验收使用 `Host: orders.example.test`，会在调整网关配置后重复发送同一请求。`readiness` 验收则启动两个鉴权实例，检查网关识别的健康实例数，以及第一个实例停止接流、退出后订单请求能否到达上游。单独运行 `moon run examples/server --target native -- readiness` 后，在标准输入逐行输入 `ready`、`drain`、`ready` 即可切换状态，关闭输入后进程退出。可在 `readiness` 后传入第二个实例的端口。[就绪控制示例](examples/server/readiness.mbt) · [就绪探测验收结果](verification/readiness-results.json)
 
@@ -568,6 +584,8 @@ rc.21 在 Envoy 1.40.2 上通过了 225 个场景。新增的 12 次请求中，
 rc.22 在 Envoy 1.40.2 上通过了 233 个场景。新增的 8 次会话请求中，只有 Alice 的唯一有效会话到达上游。上游收到确认的用户身份和订单引用，Cookie 和 Authorization 头的数量均为零。6 次凭据缺失或无效返回 401，Bob 的有效会话因缺少订单权限返回 403。[rc.22 联调结果](verification/session-cookie-results.json)
 
 rc.23 在 Envoy 1.40.2 上通过了 245 个场景。新增的 12 次审计请求分别使用字符串和数组声明。持有必需权限和任一审计权限的 4 次请求到达上游，缺少权限或跨租户的 6 次请求返回 403，候选权限配置错误的 2 次请求返回 503。[rc.23 联调结果](verification/alternative-scope-results.json)
+
+rc.24 在 Envoy 1.40.2 上通过了 254 个场景。新增的 9 次请求中，近期已认证的 Alice 成功读取本租户订单，上游收到了确认的身份。认证时间过早、在未来、类型或精度不符、仅提供签发时间以及跨租户读取共返回 7 次 403；签名无效由网关返回 401。[rc.24 联调结果](verification/recent-auth-results.json)
 
 ## 性能复现
 

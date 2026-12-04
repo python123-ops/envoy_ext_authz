@@ -3,6 +3,7 @@
 pub struct JwtFields {
   priv strings : Map[String, String]
   priv lists : Map[String, Array[String]]
+  priv numbers : Map[String, Double]
   priv bools : Map[String, Bool]
 }
 
@@ -10,6 +11,12 @@ pub struct JwtFields {
 /// Read a selected string claim, preserving an empty string.
 pub fn JwtFields::string(self : JwtFields, name : String) -> String? {
   self.strings.get(name)
+}
+
+///|
+/// Read a finite number from Envoy's binary64 representation of the selected claim.
+pub fn JwtFields::number(self : JwtFields, name : String) -> Double? {
+  self.numbers.get(name)
 }
 
 ///|
@@ -57,6 +64,7 @@ fn jwt_selected_entries(
 ///|
 priv enum JwtMetadataValue {
   Text(String)
+  NumberValue(Double)
   BoolValue(UInt64)
   Object(BytesView)
   List(BytesView)
@@ -85,11 +93,14 @@ fn jwt_metadata_value(data : BytesView) -> JwtMetadataValue raise {
           Other
         }
         (2, 1) => {
-          guard reader.take(8UL) is [u64le(bits)] &&
-            bits.reinterpret_as_double().is_finite() else {
+          guard reader.take(8UL) is [u64le(bits)] else {
+            raise CodecError("truncated JSON number")
+          }
+          let number = bits.reinterpret_as_double()
+          guard number.is_finite() else {
             raise CodecError("invalid JSON number")
           }
-          Other
+          NumberValue(number)
         }
         (3, 2) => Text(@utf8.decode(required_payload(reader.payload(wire))))
         (4, 0) => BoolValue(reader.varint())
@@ -129,7 +140,12 @@ fn decode_jwt_fields(
   payload_key : String,
   selection : Map[String, JwtClaimKind],
 ) -> JwtFields raise {
-  let claims : JwtFields = { strings: Map([]), lists: Map([]), bools: Map([]), }
+  let claims : JwtFields = {
+    strings: Map([]),
+    lists: Map([]),
+    bools: Map([]),
+    numbers: Map([]),
+  }
   let attributes = nested_message(data[:], 1)
   guard optional_field(attributes, 11) is Some(metadata) else { return claims }
   let jwt_filter = "envoy.filters.http.jwt_authn"
@@ -152,6 +168,7 @@ fn decode_jwt_fields(
   let fields = jwt_selected_entries(object, 1, key => selection.contains(key))
   for key, data in fields {
     match (selection[key], jwt_metadata_value(data)) {
+      (NumberClaim, NumberValue(v)) => claims.numbers[key] = v
       (BoolClaim, BoolValue(v)) =>
         match v {
           0UL => claims.bools[key] = false

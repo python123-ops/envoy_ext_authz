@@ -99,6 +99,7 @@ priv enum JwtClaimKind {
   StringClaim
   StringListClaim
   BoolClaim
+  NumberClaim
 }
 
 ///|
@@ -211,6 +212,7 @@ fn jwt_configuration(
   string_claims : Array[String],
   string_list_claims : Array[String],
   bool_claims : Array[String],
+  number_claims : Array[String],
   allowed_headers : Array[String],
   identity_headers : Array[String],
   allowed_context_keys : Array[String],
@@ -222,6 +224,7 @@ fn jwt_configuration(
       (string_claims, StringClaim),
       (string_list_claims, StringListClaim),
       (bool_claims, BoolClaim),
+      (number_claims, NumberClaim),
     ] {
     for name in names {
       guard !name.is_empty() && !fields.contains(name) else {
@@ -414,7 +417,7 @@ pub fn Service::with_jwt_claims(
 }
 
 ///|
-/// Read selected top-level strings, string arrays, and booleans from jwt_authn.
+/// Read selected top-level strings, string arrays, booleans, and numbers from jwt_authn.
 /// Select at least one claim and assign each exact name a single type.
 pub fn Service::with_jwt_fields(
   policy : (Request, PolicyAttributes, JwtFields) -> Decision,
@@ -422,12 +425,13 @@ pub fn Service::with_jwt_fields(
   string_claims~ : Array[String],
   string_list_claims~ : Array[String],
   bool_claims~ : Array[String] = [],
+  number_claims~ : Array[String] = [],
   allowed_headers~ : Array[String],
   identity_headers~ : Array[String],
   allowed_context_keys~ : Array[String] = [],
 ) -> Service raise JwtConfigurationError {
   let (config, selection) = jwt_configuration(
-    payload_key, string_claims, string_list_claims, bool_claims, allowed_headers,
+    payload_key, string_claims, string_list_claims, bool_claims, number_claims, allowed_headers,
     identity_headers, allowed_context_keys,
   )
   { config, policy: WithJwt(selection, policy), }
@@ -556,7 +560,7 @@ pub fn AsyncService::with_jwt_claims(
 }
 
 ///|
-/// Await a policy with selected JWT strings, string arrays, and booleans.
+/// Await a policy with selected JWT strings, string arrays, booleans, and numbers.
 /// Claim names and configuration follow Service::with_jwt_fields.
 pub fn AsyncService::with_jwt_fields(
   policy : async (Request, PolicyAttributes, JwtFields) -> Decision,
@@ -564,12 +568,13 @@ pub fn AsyncService::with_jwt_fields(
   string_claims~ : Array[String],
   string_list_claims~ : Array[String],
   bool_claims~ : Array[String] = [],
+  number_claims~ : Array[String] = [],
   allowed_headers~ : Array[String],
   identity_headers~ : Array[String],
   allowed_context_keys~ : Array[String] = [],
 ) -> AsyncService raise JwtConfigurationError {
   let (config, selection) = jwt_configuration(
-    payload_key, string_claims, string_list_claims, bool_claims, allowed_headers,
+    payload_key, string_claims, string_list_claims, bool_claims, number_claims, allowed_headers,
     identity_headers, allowed_context_keys,
   )
   { config, policy: WithJwt(selection, policy), }

@@ -230,6 +230,42 @@ async test "boolean-only JWT selection preserves false, omits other types, and s
 }
 
 ///|
+async test "numeric JWT selection preserves finite fractions through suspended checks" {
+  let samples : Array[Double?] = []
+  let service = @envoy_ext_authz.AsyncService::with_jwt_fields(
+    (_, _, fields) => {
+      @async.pause()
+      samples.push(fields.number("level"))
+      Deny(403)
+    },
+    payload_key="orders",
+    string_claims=[],
+    string_list_claims=[],
+    number_claims=["level"],
+    identity_headers=[],
+    allowed_headers=[],
+  )
+  for
+    value in [
+      b"\x11\x00\x00\x00\x00\x00\x00\xf8\xbf",
+      b"\x11\x00\x00\x00\x00\x00\x00\x00\x00",
+      jwt_string_value("0"),
+    ] {
+    assert_eq(service.check(jwt_field_request(value, name="level")), plain_403)
+  }
+  for
+    value in [
+      b"\x11\x00\x00\x00\x00\x00\x00\xf8\x7f", b"\x11\x00\x00\x00\x00\x00\x00\xf0\x7f",
+    ] {
+    let result = Ok(service.check(jwt_field_request(value, name="level"))) catch {
+      e => Err(e)
+    }
+    assert_true(result is Err(InvalidRequest))
+  }
+  assert_eq(samples, [Some(-1.5), Some(0.0), None])
+}
+
+///|
 async test "malformed list elements affect only policies selecting their list type" {
   // A ListValue whose first embedded Value declares two bytes and supplies one.
   let bad = jwt_field_request(jwt_message(6, b"\x0a\x02x"))
