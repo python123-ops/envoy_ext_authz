@@ -253,3 +253,43 @@ async test "async checks see credentials after suspension and only emit removals
   assert_eq(first.check(credential_request), plain_403)
   assert_eq(second.check(credential_request), plain_403)
 }
+
+///|
+async test "consumed credentials add visibility only for named removals on derived services" {
+  let policy = (req : @envoy_ext_authz.Request) => {
+    if req.headers == { "x-ignored": "outside", "x-api-key": "test-key" } {
+      @envoy_ext_authz.Decision::Allow([])
+    } else {
+      Deny(401)
+    }
+  }
+  let base = @envoy_ext_authz.Service::new(
+    policy,
+    allowed_headers=["x-ignored"],
+    identity_headers=[],
+  ).without_upstream_credentials(["cookie", "x-api-key"])
+  let headers = ["x-api-key", "x-api-key"]
+  let sync = base.with_consumed_credentials(headers)
+  let pending = @envoy_ext_authz.AsyncService::new(
+      req => {
+        @async.pause()
+        policy(req)
+      },
+      allowed_headers=["x-ignored"],
+      identity_headers=[],
+    )
+    .without_upstream_credentials(["cookie"])
+    .with_consumed_credentials(headers)
+  headers[0] = "authorization"
+  let expected = allow_with_removals(["cookie", "x-api-key"])
+  assert_eq(base.check(credential_request), plain_401)
+  assert_eq(sync.check(credential_request), expected)
+  assert_eq(pending.check(credential_request), expected)
+  assert_true(
+    credential_option_error(() => {
+      ignore(sync.with_consumed_credentials(["authorization", "host"]))
+    })
+    is Some(InvalidHeaderName),
+  )
+  assert_eq(sync.check(credential_request), expected)
+}

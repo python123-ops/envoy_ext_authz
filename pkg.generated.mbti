@@ -68,6 +68,7 @@ pub async fn AsyncService::check(Self, Bytes) -> Bytes raise CheckError
 pub fn AsyncService::new(async (Request) -> Decision, allowed_headers~ : Array[String], identity_headers~ : Array[String]) -> Self raise ConfigurationError
 pub fn AsyncService::with_attributes(async (Request, PolicyAttributes) -> Decision, allowed_headers~ : Array[String], identity_headers~ : Array[String], allowed_context_keys? : Array[String]) -> Self raise RouteConfigurationError
 pub fn AsyncService::with_bearer_challenge(Self, String) -> Self raise BearerRealmError
+pub fn AsyncService::with_consumed_credentials(Self, Array[String]) -> Self raise CredentialHeaderError
 pub fn AsyncService::with_context(async (Request, Map[String, String]) -> Decision, allowed_context_keys~ : Array[String], allowed_headers~ : Array[String], identity_headers~ : Array[String]) -> Self raise RouteConfigurationError
 pub fn AsyncService::with_denial_no_store(Self) -> Self
 pub fn AsyncService::with_denial_problem(Self, Int32, detail? : String) -> Self raise DenialProblemError
@@ -142,6 +143,7 @@ pub fn Service::check(Self, Bytes) -> Bytes raise CheckError
 pub fn Service::new((Request) -> Decision, allowed_headers~ : Array[String], identity_headers~ : Array[String]) -> Self raise ConfigurationError
 pub fn Service::with_attributes((Request, PolicyAttributes) -> Decision, allowed_headers~ : Array[String], identity_headers~ : Array[String], allowed_context_keys? : Array[String]) -> Self raise RouteConfigurationError
 pub fn Service::with_bearer_challenge(Self, String) -> Self raise BearerRealmError
+pub fn Service::with_consumed_credentials(Self, Array[String]) -> Self raise CredentialHeaderError
 pub fn Service::with_context((Request, Map[String, String]) -> Decision, allowed_context_keys~ : Array[String], allowed_headers~ : Array[String], identity_headers~ : Array[String]) -> Self raise RouteConfigurationError
 pub fn Service::with_denial_no_store(Self) -> Self
 pub fn Service::with_denial_problem(Self, Int32, detail? : String) -> Self raise DenialProblemError

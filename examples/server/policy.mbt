@@ -23,13 +23,12 @@ fn orders_with_maintenance(request : @authz.Request) -> @authz.Decision {
 }
 
 ///|
-fn api_key_policy(request : @authz.Request, header : String) -> @authz.Decision {
-  let user = match request.headers.get(header) {
+fn api_key_user(request : @authz.Request, header : String) -> String? {
+  match request.headers.get(header) {
     Some("alice-demo") => Some("alice")
     Some("bob-demo") => Some("bob")
     _ => None
   }
-  read_demo_order(request, user)
 }
 
 ///|

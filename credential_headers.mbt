@@ -81,3 +81,37 @@ pub fn AsyncService::without_upstream_credentials(
 ) -> AsyncService raise CredentialHeaderError {
   { ..self, config: self.config.without_upstream_credentials(headers), }
 }
+
+///|
+fn ServiceConfig::with_consumed_credentials(
+  self : ServiceConfig,
+  headers : Array[String],
+) -> ServiceConfig raise CredentialHeaderError {
+  let config = self.without_upstream_credentials(headers)
+  let visible = self.allowed_headers.copy()
+  for name in headers {
+    if !visible.contains(name) {
+      visible.push(name)
+    }
+  }
+  { ..config, allowed_headers: visible, }
+}
+
+///|
+/// Expose these credential headers to the policy and remove them on allow.
+/// Uses the same names, limits and conflict checks as without_upstream_credentials.
+pub fn Service::with_consumed_credentials(
+  self : Service,
+  headers : Array[String],
+) -> Service raise CredentialHeaderError {
+  { ..self, config: self.config.with_consumed_credentials(headers), }
+}
+
+///|
+/// Expose and remove credentials as in Service::with_consumed_credentials.
+pub fn AsyncService::with_consumed_credentials(
+  self : AsyncService,
+  headers : Array[String],
+) -> AsyncService raise CredentialHeaderError {
+  { ..self, config: self.config.with_consumed_credentials(headers), }
+}

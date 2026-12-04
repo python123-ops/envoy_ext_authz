@@ -164,13 +164,25 @@ async fn main {
     [_, mode] if mode == "credentials" || mode == "api-key" => {
       let header = if mode == "api-key" { "api-key" } else { "x-api-key" }
       @authz.Service::new(
-        request => api_key_policy(request, header),
+        request => read_demo_order(request, api_key_user(request, header)),
         allowed_headers=[header],
         identity_headers~,
       ).without_upstream_credentials([
         "authorization", "cookie", "x-api-key", "x-orders-token", "api-key",
       ])
     }
+    [_, "paired-credentials"] =>
+      @authz.Service::new(
+        request => {
+          guard demo_user(request) is Some(user) &&
+            api_key_user(request, "api-key") == Some(user) else {
+            return Deny(401)
+          }
+          read_demo_order(request, Some(user))
+        },
+        allowed_headers=[],
+        identity_headers~,
+      ).with_consumed_credentials(["authorization", "api-key"])
     [_, "tenant"] =>
       @authz.Service::new(tenant_policy(), allowed_headers~, identity_headers~)
     [_, "route"] =>
@@ -273,7 +285,7 @@ async fn main {
       ).without_upstream_authorization()
     _ =>
       fail(
-        "Usage: server simple | trace | bearer | bearer-no-store | problems | session | credentials | api-key | tenant | async | route | principal | jwt | scopes | scope-array | roles | recent-auth | recent-mfa | order-access | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
+        "Usage: server simple | trace | bearer | bearer-no-store | problems | session | credentials | api-key | paired-credentials | tenant | async | route | principal | jwt | scopes | scope-array | roles | recent-auth | recent-mfa | order-access | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
       )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)

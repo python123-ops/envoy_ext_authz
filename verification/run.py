@@ -1413,10 +1413,23 @@ def verify_credentials(args, tmp, envoy):
             cases.append({**case, "upstream_credential_header_counts": observed,
                           "upstream_order_references": public_references})
 
-        for mode in ("simple", "credentials", "session", "api-key"):
+        for mode in ("simple", "credentials", "session", "api-key", "paired-credentials"):
             with ExitStack() as processes:
                 processes.enter_context(running([str(args.server), mode], tmp / f"headers-{mode}.log", 19001))
                 processes.enter_context(running(envoy + [str(config_path)], tmp / f"headers-envoy-{mode}.log", 19000))
+                if mode == "paired-credentials":
+                    pair = {**HEADERS, "Api-Key": "alice-demo", "X-Order-Reference": marker}
+                    allowed("matching credential pair is consumed", pair, 0, [marker], api_keys=0)
+                    for label, supplied, status in [
+                        ("missing bearer", {"Api-Key": "alice-demo"}, 401),
+                        ("missing api-key", HEADERS, 401),
+                        ("different subjects", {**pair, "Api-Key": "bob-demo"}, 401),
+                        ("subject without order access", {"Authorization": "Bearer bob-demo",
+                                                         "Api-Key": "bob-demo"}, 403),
+                    ]:
+                        cases.append(verify_request(upstream, "credential pair rejects " + label,
+                                                    status, headers=supplied))
+                    continue
                 if mode == "simple":
                     allowed("simple control forwards all four credential headers", headers, 1, [marker])
                     allowed("unconfigured service forwards api-key", {**headers, "Api-Key": "fixture-key"},

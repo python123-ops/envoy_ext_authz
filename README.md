@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.29` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.29 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.29` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.30` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.30 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.30` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -123,6 +123,16 @@ fn consume_order_credentials(service : @authz.Service) -> @authz.Service raise @
 运行 `moon run examples/server --target native -- credentials` 启动示例。经示例网关携带 `x-api-key: alice-demo` 读取 `/tenants/acme/orders/1` 时，上游通过 `x-authenticated-user` 获得确认的身份。[订单策略](examples/server/policy.mbt)
 
 客户端使用 `api-key` 时，运行 `moon run examples/server --target native -- api-key`。该策略只用 `api-key` 认证，原有 `credentials` 模式只用 `x-api-key` 认证。两个示例都显式清除发往上游的这两种密钥头。使用 SDK 时可通过 `without_upstream_credentials(["api-key"])` 单独清除这个头。
+
+同步或异步策略需要读取并清除同一批凭据时，可以一次声明这些头。下面的配置保留服务已有的可读请求头和清理规则，加入的凭据在放行时由 Envoy 从上游请求中移除。只需清除的其他头仍可用 `without_upstream_credentials` 配置。
+
+```moonbit
+fn consume_order_key_pair(service : @authz.Service) -> @authz.Service raise @authz.CredentialHeaderError {
+  service.with_consumed_credentials(["authorization", "api-key"])
+}
+```
+
+运行 `moon run examples/server --target native -- paired-credentials`。订单示例要求 Bearer 令牌和 API 密钥都有效且对应同一用户。缺少任意一项或身份不一致返回 401，身份匹配后再检查订单权限。有效性、身份匹配和访问权限由策略判断。
 
 ## 用已验证的 JWT 限制租户访问
 
@@ -549,7 +559,7 @@ moon build --target native --release examples/server
 python3 verification/run.py
 ```
 
-最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`trace`、`tenant`、`async`、`route`、`readiness`、`bearer`、`bearer-no-store`、`problems`、`credentials`、`api-key`、`session`、`mtls`、`principal`、`jwt`、`scopes`、`scope-array`、`roles`、`order-access`、`recent-auth`、`recent-mfa`、`reload`、`reload-versioned`、`reload-checkpoint`、`metrics` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19006，以及为管理接口和凭据验收上游随机分配的回环端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
+最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`trace`、`tenant`、`async`、`route`、`readiness`、`bearer`、`bearer-no-store`、`problems`、`credentials`、`api-key`、`paired-credentials`、`session`、`mtls`、`principal`、`jwt`、`scopes`、`scope-array`、`roles`、`order-access`、`recent-auth`、`recent-mfa`、`reload`、`reload-versioned`、`reload-checkpoint`、`metrics` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19006，以及为管理接口和凭据验收上游随机分配的回环端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
 
 `route` 验收使用 `Host: orders.example.test`，会在调整网关配置后重复发送同一请求。`readiness` 验收则启动两个鉴权实例，检查网关识别的健康实例数，以及第一个实例停止接流、退出后订单请求能否到达上游。单独运行 `moon run examples/server --target native -- readiness` 后，在标准输入逐行输入 `ready`、`drain`、`ready` 即可暂停和恢复接流。输入完整一行 `retire` 会永久摘流，之后输入 `ready` 仍保持不就绪。关闭标准输入后示例进程退出。可在 `readiness` 后传入第二个实例的端口。[就绪控制示例](examples/server/readiness.mbt) · [就绪探测验收结果](verification/readiness-results.json)
 
@@ -614,6 +624,8 @@ rc.27 在 Envoy 1.40.2 上通过了 266 个场景。近期认证示例使用 SDK
 rc.28 在 Envoy 1.40.2 上通过了 277 个场景。新增的 11 次近期多因素认证请求中，1 次本租户读取成功，9 次策略拒绝返回 403，1 次签名错误返回 401。上游只收到获准的请求。[rc.28 联调结果](verification/recent-mfa-results.json)
 
 rc.29 在 Envoy 1.40.2 上通过了 283 个场景。对照服务将 `api-key` 转发到上游；启用凭据清理的三个获准请求中，上游收到的 `api-key` 均为零。缺少指定密钥头返回 401，用户无订单权限返回 403，两次请求均未到达上游。[rc.29 联调结果](verification/api-key-results.json)
+
+rc.30 在 Envoy 1.40.2 上通过了 288 个场景。新增的五次双凭据请求中，只有同一获准用户的两项有效凭据通过检查，上游收到用户身份，两种凭据头的数量均为零。缺少任一凭据或身份不一致返回 401，有效用户无订单权限返回 403。[rc.30 联调结果](verification/consumed-credentials-results.json)
 
 ## 性能复现
 
