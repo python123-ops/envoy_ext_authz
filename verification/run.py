@@ -1443,7 +1443,7 @@ def verify_problem_details(args, tmp, upstream, envoy):
             raise AssertionError("duplicate JSON member in problem details")
         return obj
 
-    def check(name, status, *, path=ORDER, auth=None, method="GET", formatted=False):
+    def check(name, status, *, path=ORDER, auth=None, method="GET", formatted=False, no_store=False):
         def inspect(response, body):
             types = response.headers.get_all("Content-Type", [])
             caches = response.headers.get_all("Cache-Control", [])
@@ -1475,10 +1475,12 @@ def verify_problem_details(args, tmp, upstream, envoy):
                         raise AssertionError(f"{name}: incorrect problem members or types")
                     result["problem"] = problem
             else:
-                if any(media in t.lower() for t in types) or caches:
+                if any(media in t.lower() for t in types) or caches != (["no-store"] if no_store else []):
                     raise AssertionError(f"{name}: unexpected problem response headers")
-                if status == 401 and body:
-                    raise AssertionError(f"{name}: legacy denial body changed")
+                if status in (401, 403) and body:
+                    raise AssertionError(f"{name}: expected an empty denial body")
+                if no_store:
+                    result["cache_control"] = caches[0]
                 if status == 503:
                     try:
                         parsed = json.loads(body)
@@ -1494,12 +1496,19 @@ def verify_problem_details(args, tmp, upstream, envoy):
             user="alice" if status == 200 else None, upstream_authorization=False if status == 200 else None,
             challenges=['Bearer realm="orders"'] if status == 401 else [], inspect_response=inspect))
 
-    for mode in ("bearer", "problems"):
+    for mode in ("bearer", "bearer-no-store", "problems"):
         with ExitStack() as processes:
             processes.enter_context(running([str(args.server), mode], tmp / f"denial-{mode}.log", 19001))
             processes.enter_context(running(envoy + [str(CONFIG)], tmp / f"denial-envoy-{mode}.log", 19000))
             if mode == "bearer":
                 check("legacy bearer denial keeps empty response body", 401)
+                continue
+            if mode == "bearer-no-store":
+                check("plain 401 combines no-store and bearer challenge", 401, no_store=True)
+                check("plain 403 carries no-store", 403, auth={"Authorization": "Bearer bob-demo"}, no_store=True)
+                check("HEAD denial carries no-store", 401, method="HEAD", no_store=True)
+                check("denial cache setting preserves upstream response", 200, auth=HEADERS)
+                check("denial cache setting preserves gateway service error", 503, path="/maintenance", auth=HEADERS)
                 continue
             check("unauthorized problem composes with bearer challenge", 401, path=probe_path,
                   auth={"Authorization": "Bearer problem-token-probe"}, formatted=True)

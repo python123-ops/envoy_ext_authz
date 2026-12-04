@@ -109,6 +109,7 @@ priv struct ServiceConfig {
   allowed_context_keys : Array[String]
   read_source_principal : Bool
   bearer_challenge : String?
+  denial_no_store : Bool
   unauthorized_problem : Bytes?
   forbidden_problem : Bytes?
   credential_headers : Array[String]
@@ -158,6 +159,7 @@ fn ServiceConfig::new(
     allowed_context_keys: [],
     read_source_principal: false,
     bearer_challenge: None,
+    denial_no_store: false,
     unauthorized_problem: None,
     forbidden_problem: None,
     credential_headers: no_credential_headers,
@@ -289,6 +291,7 @@ fn ServiceConfig::response(
     decision,
     self.identity_headers,
     bearer_challenge?=self.bearer_challenge,
+    denial_no_store=self.denial_no_store,
     denial_problem?,
     credential_headers=self.credential_headers,
   ) catch {

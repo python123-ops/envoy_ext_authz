@@ -126,6 +126,15 @@ async fn main {
       @authz.Service::new(simple_policy, allowed_headers~, identity_headers~)
       .with_bearer_challenge("orders")
       .without_upstream_authorization()
+    [_, "bearer-no-store"] =>
+      @authz.Service::new(
+        orders_with_maintenance,
+        allowed_headers~,
+        identity_headers~,
+      )
+      .with_bearer_challenge("orders")
+      .with_denial_no_store()
+      .without_upstream_authorization()
     [_, "problems"] =>
       @authz.Service::new(
         orders_with_maintenance,
@@ -259,7 +268,7 @@ async fn main {
       ).without_upstream_authorization()
     _ =>
       fail(
-        "Usage: server simple | trace | bearer | problems | session | credentials | tenant | async | route | principal | jwt | scopes | scope-array | roles | recent-auth | order-access | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
+        "Usage: server simple | trace | bearer | bearer-no-store | problems | session | credentials | tenant | async | route | principal | jwt | scopes | scope-array | roles | recent-auth | order-access | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
       )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)

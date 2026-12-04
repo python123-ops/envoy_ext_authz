@@ -276,3 +276,44 @@ test "configured 401 and 403 responses account for one completed check each" {
   assert_eq(counts.in_flight, 0UL)
   assert_eq(counts.invalid_decision, 0UL)
 }
+
+///|
+async test "plain policy denials can opt into no-store on sync and async services" {
+  let mut status = 401
+  let sync = @envoy_ext_authz.Service::new(
+    _ => Deny(status),
+    allowed_headers=[],
+    identity_headers=[],
+  )
+  let pending = @envoy_ext_authz.AsyncService::new(
+    _ => Deny(status),
+    allowed_headers=[],
+    identity_headers=[],
+  )
+  let configured = sync.with_denial_no_store().with_denial_no_store()
+  let async_configured = pending.with_denial_no_store()
+  for code in [401, 403] {
+    status = code
+    let expected_plain = if code == 401 { plain_401 } else { plain_403 }
+    assert_eq(sync.check(bearer_request), expected_plain)
+    assert_eq(pending.check(bearer_request), expected_plain)
+    let reply = configured.check(bearer_request)
+    assert_eq(async_configured.check(bearer_request), reply)
+    let denied = one_problem_field(reply, 2)
+    assert_true(problem_fields(denied, 3).is_empty())
+    let option = one_problem_field(denied, 2)
+    assert_eq(problem_fields(option, 3), [Number(2UL)])
+    let header = one_problem_field(option, 1)
+    assert_eq(one_problem_field(header, 1), b"cache-control")
+    assert_eq(one_problem_field(header, 2), b"no-store")
+    let json = sync.with_denial_problem(code)
+    assert_eq(
+      json.with_denial_no_store().check(bearer_request),
+      json.check(bearer_request),
+    )
+    assert_eq(
+      configured.with_denial_problem(code).check(bearer_request),
+      json.check(bearer_request),
+    )
+  }
+}

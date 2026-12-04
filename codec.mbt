@@ -328,7 +328,7 @@ let problem_content_type : Bytes = overwrite_header(
 )
 
 ///|
-let problem_cache_control : Bytes = overwrite_header(
+let denial_cache_control : Bytes = overwrite_header(
   "cache-control", b"no-store",
 )
 
@@ -338,6 +338,7 @@ fn encode_response(
   identity_headers : Array[String],
   bearer_challenge? : String,
   denial_problem? : Bytes,
+  denial_no_store~ : Bool = false,
   credential_headers~ : Array[String] = no_credential_headers,
 ) -> Bytes raise {
   let response = @proto.PbWriter::new()
@@ -396,8 +397,10 @@ fn encode_response(
       }
       if denial_problem is Some(body) {
         denied.message_(2, problem_content_type)
-        denied.message_(2, problem_cache_control)
+        denied.message_(2, denial_cache_control)
         denied.bytes_(3, body)
+      } else if denial_no_store {
+        denied.message_(2, denial_cache_control)
       }
       response.message_(1, status.to_bytes())
       response.message_(2, denied.to_bytes())

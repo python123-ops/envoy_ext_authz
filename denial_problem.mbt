@@ -71,3 +71,16 @@ pub fn AsyncService::with_denial_problem(
 ) -> AsyncService raise DenialProblemError {
   { ..self, config: self.config.with_denial_problem(status, detail), }
 }
+
+///|
+/// Return Cache-Control: no-store on both 401 and 403 policy decisions.
+/// The response body and any configured Bearer challenge are preserved.
+pub fn Service::with_denial_no_store(self : Service) -> Service {
+  { ..self, config: { ..self.config, denial_no_store: true, }, }
+}
+
+///|
+/// Apply the same denial cache policy as Service::with_denial_no_store.
+pub fn AsyncService::with_denial_no_store(self : AsyncService) -> AsyncService {
+  { ..self, config: { ..self.config, denial_no_store: true, }, }
+}

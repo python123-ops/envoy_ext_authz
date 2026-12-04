@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.25` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.25 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.25` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.26` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.26 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.26` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -80,6 +80,8 @@ fn order_denials(service : @authz.Service) -> @authz.Service raise @authz.Denial
 ```
 
 启用后的 GET 拒绝响应携带 `Content-Type: application/problem+json` 和 `Cache-Control: no-store`。其 `type` 为 `about:blank`，`status` 为实际 HTTP 状态码，`title` 为 `Unauthorized` 或 `Forbidden`。可选的 `detail` 是服务配置中的固定字符串，按 UTF-8 计最多 1024 字节。SDK 在配置时校验并序列化正文。两个状态分别配置，重复配置同一状态时使用最后一份内容。Bearer 服务可同时使用 `with_bearer_challenge` 在 401 上返回认证提示。
+
+需要保留空正文时，可对同步或异步服务调用 `service.with_denial_no_store()`。这样 401 和 403 都会携带一条 `Cache-Control: no-store`，提醒客户端和共享缓存不要存储这次拒绝响应。该选项可与 Bearer 认证提示组合。运行 `moon run examples/server --target native -- bearer-no-store` 即可试用。
 
 在两个终端分别运行 `moon run examples/server --target native -- problems` 和 `envoy -c verification/envoy.yaml`。以下两个请求分别触发 401 和 403，均由网关直接回复。
 
@@ -533,7 +535,7 @@ moon build --target native --release examples/server
 python3 verification/run.py
 ```
 
-最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`trace`、`tenant`、`async`、`route`、`readiness`、`bearer`、`problems`、`credentials`、`session`、`mtls`、`principal`、`jwt`、`scopes`、`scope-array`、`roles`、`order-access`、`recent-auth`、`reload`、`reload-versioned`、`reload-checkpoint`、`metrics` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19006，以及为管理接口和凭据验收上游随机分配的回环端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
+最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`trace`、`tenant`、`async`、`route`、`readiness`、`bearer`、`bearer-no-store`、`problems`、`credentials`、`session`、`mtls`、`principal`、`jwt`、`scopes`、`scope-array`、`roles`、`order-access`、`recent-auth`、`reload`、`reload-versioned`、`reload-checkpoint`、`metrics` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19006，以及为管理接口和凭据验收上游随机分配的回环端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
 
 `route` 验收使用 `Host: orders.example.test`，会在调整网关配置后重复发送同一请求。`readiness` 验收则启动两个鉴权实例，检查网关识别的健康实例数，以及第一个实例停止接流、退出后订单请求能否到达上游。单独运行 `moon run examples/server --target native -- readiness` 后，在标准输入逐行输入 `ready`、`drain`、`ready` 即可暂停和恢复接流。输入完整一行 `retire` 会永久摘流，之后输入 `ready` 仍保持不就绪。关闭标准输入后示例进程退出。可在 `readiness` 后传入第二个实例的端口。[就绪控制示例](examples/server/readiness.mbt) · [就绪探测验收结果](verification/readiness-results.json)
 
@@ -600,3 +602,5 @@ python3 verification/run.py --samples 2000 --concurrency 8 --output _build/envoy
 脚本在相同 Envoy 配置、上游和请求下比较同步租户策略与关闭外部鉴权的结果。每组预热后，经 8 个客户端并发发送 2,000 个请求。仓库保存的 `linux-results.json` 是 rc.1 的本机回环基线，包含 Envoy 和 Python 测试上游的耗时。[同步策略基线](verification/linux-results.json) · [Linux CI](https://github.com/python123-ops/envoy_ext_authz/actions/workflows/verify.yml)
 
 本项目采用 Apache-2.0 许可证。[LICENSE](LICENSE)
+
+rc.26 在 Envoy 1.40.2 上通过了 263 个场景。启用拒绝响应缓存控制后，GET 的 401、403 和 HEAD 的 401 均携带一条 `Cache-Control: no-store`，正文字节数均为零。两个 401 同时携带 Bearer 认证提示。获准请求到达上游，策略故障返回 503。[rc.26 联调结果](verification/denial-cache-results.json)
