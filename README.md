@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.24` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.24 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.24` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.25` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.25 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.25` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -378,7 +378,9 @@ transport_socket:
 
 策略依赖密钥或权限快照时，可以先启动监听，让网关探测服务。为每个需要独立切换的实例创建 `@transport.Readiness::new()`，再用 `readiness.new_server(service)` 或 `readiness.new_async_server(service)` 创建服务器。初始状态是 `NOT_SERVING`。应用成功装载策略后调用 `readiness.set_ready(true)`，网关即可通过标准 gRPC 健康检查发现该实例。探测支持 `Health/Check` 与 `Health/Watch`，服务名可填写 `envoy.service.auth.v3.Authorization` 或空字符串。[gRPC 健康检查](https://grpc.io/docs/guides/health-checking/)
 
-准备下线时先调用 `readiness.set_ready(false)`。此时即使网关还没发出下一次探测，SDK 也会在执行策略前对新鉴权调用返回 `UNAVAILABLE`。已经开始的异步策略仍按原有时限完成。服务可以重新就绪，也可以由应用关闭监听。直接调用 `Service::check` 或 `AsyncService::check` 的程序自行管理就绪状态。
+临时暂停接流时调用 `readiness.set_ready(false)`，恢复时调用 `set_ready(true)`。滚动发布中，实例确定要退出时调用 `readiness.retire()`。共用这个句柄的监听器会持续报告 `NOT_SERVING`，后续就绪回调和重复摘流都不会重新开放鉴权。其他副本可用各自的句柄独立接流。
+
+摘流在 SDK 端立即生效：新鉴权调用返回 gRPC `UNAVAILABLE`，已开始的异步策略仍可在原有时限内完成。应用可以继续接受健康探测，等网关切走流量后再调用 `server.graceful_stop()` 关闭监听。直接调用 `Service::check` 或 `AsyncService::check` 的程序自行管理就绪状态。
 
 在 Envoy 的 `authz` 集群中加入以下字段，并保留 ext_authz 过滤器的 `failure_mode_allow: false`。单实例部署将 `healthy_panic_threshold` 设为零后，网关在所有实例都不健康时返回配置的错误响应。以下是接入示例，联调脚本将间隔缩短到 200 ms 以验证切换。[Envoy 健康检查配置](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/core/v3/health_check.proto) · [联调脚本](verification/run.py)
 
@@ -533,7 +535,7 @@ python3 verification/run.py
 
 最后一条命令在 Linux 启动真实 Envoy、授权服务和测试上游，覆盖 `simple`、`trace`、`tenant`、`async`、`route`、`readiness`、`bearer`、`problems`、`credentials`、`session`、`mtls`、`principal`、`jwt`、`scopes`、`scope-array`、`roles`、`order-access`、`recent-auth`、`reload`、`reload-versioned`、`reload-checkpoint`、`metrics` 以及服务侧网关身份验证。脚本需要 Python 3、PyYAML、OpenSSL 命令行工具、支持 HTTP/2 的 curl 和 Envoy 1.40.2，可用 `--envoy` 指定 Envoy 可执行文件。证书、私钥和 JWKS 均在临时目录中生成，结束后删除。测试占用本机端口 19000–19006，以及为管理接口和凭据验收上游随机分配的回环端口。[网关配置](verification/envoy.yaml) · [MoonPolicyKit 授权示例](examples/server/policy.mbt)
 
-`route` 验收使用 `Host: orders.example.test`，会在调整网关配置后重复发送同一请求。`readiness` 验收则启动两个鉴权实例，检查网关识别的健康实例数，以及第一个实例停止接流、退出后订单请求能否到达上游。单独运行 `moon run examples/server --target native -- readiness` 后，在标准输入逐行输入 `ready`、`drain`、`ready` 即可切换状态，关闭输入后进程退出。可在 `readiness` 后传入第二个实例的端口。[就绪控制示例](examples/server/readiness.mbt) · [就绪探测验收结果](verification/readiness-results.json)
+`route` 验收使用 `Host: orders.example.test`，会在调整网关配置后重复发送同一请求。`readiness` 验收则启动两个鉴权实例，检查网关识别的健康实例数，以及第一个实例停止接流、退出后订单请求能否到达上游。单独运行 `moon run examples/server --target native -- readiness` 后，在标准输入逐行输入 `ready`、`drain`、`ready` 即可暂停和恢复接流。输入完整一行 `retire` 会永久摘流，之后输入 `ready` 仍保持不就绪。关闭标准输入后示例进程退出。可在 `readiness` 后传入第二个实例的端口。[就绪控制示例](examples/server/readiness.mbt) · [就绪探测验收结果](verification/readiness-results.json)
 
 在 `async` 模式中，授权服务先验证演示凭据，再向固定的本机权限目录查询该主体所属租户。请求使用 `GET /allow/alice` 或 `GET /allow/bob`，目录只接收主体标识。目录返回 404 表示该主体没有授权，目录停机、响应不合法或查询超时则报告服务故障。联调脚本会挂起 Alice 的查询，检查 Bob 能否同时访问自己的订单，以及名额用尽时新请求是否抵达目录或上游。示例凭据仅供本机演示。[目录策略](examples/server/directory.mbt) · [异步验收结果](verification/async-results.json)
 
@@ -586,6 +588,8 @@ rc.22 在 Envoy 1.40.2 上通过了 233 个场景。新增的 8 次会话请求�
 rc.23 在 Envoy 1.40.2 上通过了 245 个场景。新增的 12 次审计请求分别使用字符串和数组声明。持有必需权限和任一审计权限的 4 次请求到达上游，缺少权限或跨租户的 6 次请求返回 403，候选权限配置错误的 2 次请求返回 503。[rc.23 联调结果](verification/alternative-scope-results.json)
 
 rc.24 在 Envoy 1.40.2 上通过了 254 个场景。新增的 9 次请求中，近期已认证的 Alice 成功读取本租户订单，上游收到了确认的身份。认证时间过早、在未来、类型或精度不符、仅提供签发时间以及跨租户读取共返回 7 次 403；签名无效由网关返回 401。[rc.24 联调结果](verification/recent-auth-results.json)
+
+rc.25 在 Envoy 1.40.2 上通过了 258 个场景。双副本测试中，主实例收到 `retire` 后紧接着收到 `ready`，网关仍只识别到一个健康副本，8 次订单请求均成功。暂停剩余副本后，8 次请求全部返回 503，上游收到零次请求；恢复该副本后，接下来的 8 次请求全部成功。[rc.25 联调结果](verification/retirement-results.json)
 
 ## 性能复现
 

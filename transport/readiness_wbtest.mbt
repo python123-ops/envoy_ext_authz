@@ -144,6 +144,47 @@ async test "readiness handles isolate independent listeners using the same polic
 }
 
 ///|
+async test "retirement rejects late readiness updates while an admitted policy finishes" {
+  let entered = @async.Semaphore(1, initial_value=0)
+  let release = @async.Semaphore(1, initial_value=0)
+  let ready = Readiness::new()
+  let mut calls = 0
+  let pending = @authz.AsyncService::new(
+    _ => {
+      calls += 1
+      entered.release()
+      release.acquire()
+      Allow([])
+    },
+    allowed_headers=[],
+    identity_headers=[],
+  )
+  let server = ready.new_async_server(pending, policy_timeout_ms=6000)
+  let req = request_prefix + b"s"
+  ready.set_ready(true)
+  with_async_channel(server, (channel, _) => {
+    @async.with_task_group(group => {
+      let admitted = group.spawn(() => channel.unary(check_path, req))
+      entered.acquire()
+      ready.retire()
+      ready.set_ready(true)
+      ready.retire()
+      assert_health_state(channel, b"\x08\x02")
+      assert_eq(channel.unary(check_path, req).grpc_status, 14)
+      release.release()
+      assert_eq(admitted.wait().one(), b"\x0a\x00\x1a\x00")
+      assert_eq(calls, 1)
+    })
+  })
+  let sync = @authz.Service::new(_ => Allow([]), allowed_headers=[], identity_headers=[])
+  with_async_channel(ready.new_server(sync), (channel, _) => {
+    ready.set_ready(true)
+    assert_health_state(channel, b"\x08\x02")
+    assert_eq(channel.unary(check_path, req).grpc_status, 14)
+  })
+}
+
+///|
 async test "Health Watch publishes the initial state and subsequent transitions" {
   let ready = Readiness::new()
   let service = @authz.Service::new(_ => Allow([]), allowed_headers=[], identity_headers=[])

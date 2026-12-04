@@ -380,6 +380,10 @@ def verify_readiness(args, tmp, upstream, envoy):
             (service, b"ready\n", 1, "policy resumed"),
             (replica, b"ready\n", 2, "both authorization replicas ready"),
             (service, b"drain\n", 1, "replica serves during primary drain"),
+            (service, b"ready\n", 2, "primary resumes before permanent retirement"),
+            (service, b"retire\r\nready\n", 1, "late ready cannot reactivate retired primary"),
+            (replica, b"drain\n", 0, "no traffic reaches upstream with retired primary and paused replica"),
+            (replica, b"ready\n", 1, "independent replica resumes after primary retirement"),
         ]:
             target.stdin.write(control)
             target.stdin.flush()

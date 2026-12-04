@@ -7,8 +7,20 @@ async test "only complete ready lines enable service; EOF withdraws readiness" {
   }
   defer input.close()
   let states : Array[Bool] = []
-  read_commands(input, value => states.push(value))
+  read_commands(input, value => states.push(value), () => ())
   assert_true(states == [true, false, true, false, true, false])
+}
+
+///|
+async test "only exact terminated retire commands permanently withdraw readiness" {
+  let input = @io.MemoryReader() <| writer => {
+    writer.write(b"retired\nretire\rjunk\nreti")
+    writer.write(b"re\r\nretire\nretire")
+  }
+  defer input.close()
+  let mut count = 0
+  read_commands(input, _ => (), () => count += 1)
+  assert_eq(count, 2)
 }
 
 ///|
@@ -17,7 +29,7 @@ async test "control read failure withdraws readiness and propagates" {
   defer input.close()
   let mut ready = true
   let failed = try {
-    read_commands(input, value => ready = value)
+    read_commands(input, value => ready = value, () => ())
     false
   } catch {
     _ => true

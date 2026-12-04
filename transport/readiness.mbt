@@ -3,12 +3,13 @@
 /// probes and admission to Authorization.Check read the same status.
 pub struct Readiness {
   priv health : @health.HealthService
+  priv mut retired : Bool
 }
 
 ///|
 /// Start with both the overall server and the authorization service NOT_SERVING.
 pub fn Readiness::new() -> Readiness {
-  let state = { health: @health.HealthService::new(), }
+  let state = { health: @health.HealthService::new(), retired: false, }
   state.set_ready(false)
   state
 }
@@ -17,9 +18,21 @@ pub fn Readiness::new() -> Readiness {
 /// Update both gRPC health names and admission for subsequent checks.
 /// Policy calls already admitted continue to completion or cancellation.
 pub fn Readiness::set_ready(self : Readiness, ready : Bool) -> Unit {
+  if self.retired {
+    return
+  }
   let status : @health.ServingStatus = if ready { Serving } else { NotServing }
   self.health.set_status("", status)
   self.health.set_status(authorization_service_name, status)
+}
+
+///|
+/// Permanently withdraw this handle and all listeners sharing it from service.
+/// Subsequent readiness updates have no effect. Admitted checks continue, and
+/// the owner can close the listener after traffic has drained.
+pub fn Readiness::retire(self : Readiness) -> Unit {
+  self.set_ready(false)
+  self.retired = true
 }
 
 ///|
