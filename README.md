@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.26` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.26 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.26` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.27` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.27 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.27` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -189,11 +189,11 @@ fn orders_enabled(fields : @authz.JwtFields) -> Bool {
 
 ```moonbit
 fn authenticated_within_five_minutes(fields : @authz.JwtFields, now_seconds : UInt64) -> Bool {
-  guard fields.number("auth_time") is Some(t) else { return false }
-  let now = now_seconds.to_double()
-  t >= 0.0 && t == t.floor() && t <= now && now - t <= 300.0
+  fields.authenticated_within(now_seconds~, max_age_seconds=300UL)
 }
 ```
+
+传入服务端时钟的 Unix 整秒和允许的最大间隔。窗口包含两端，零秒窗口只接受当前秒。SDK 要求 Envoy 解码后的 `auth_time` 为 0 到 2⁵³−1 范围内的整数。缺失、类型错误、超出范围或晚于服务端时钟时返回 `false`。
 
 使用订单 JWT 网关配置，运行 `moon run examples/server --target native -- recent-auth`。示例按服务端时钟的整秒比较，接受当前秒至 300 秒前（含边界）的认证时间；仍要求主体已识别，且请求路径与令牌租户一致。签发方需要在面向订单 API 的访问令牌中提供此声明。[订单策略](examples/server/main.mbt)
 
@@ -593,6 +593,10 @@ rc.24 在 Envoy 1.40.2 上通过了 254 个场景。新增的 9 次请求中，�
 
 rc.25 在 Envoy 1.40.2 上通过了 258 个场景。双副本测试中，主实例收到 `retire` 后紧接着收到 `ready`，网关仍只识别到一个健康副本，8 次订单请求均成功。暂停剩余副本后，8 次请求全部返回 503，上游收到零次请求；恢复该副本后，接下来的 8 次请求全部成功。[rc.25 联调结果](verification/retirement-results.json)
 
+rc.26 在 Envoy 1.40.2 上通过了 263 个场景。启用拒绝响应缓存控制后，GET 的 401、403 和 HEAD 的 401 均携带一条 `Cache-Control: no-store`，正文字节数均为零。两个 401 同时携带 Bearer 认证提示。获准请求到达上游，策略故障返回 503。[rc.26 联调结果](verification/denial-cache-results.json)
+
+rc.27 在 Envoy 1.40.2 上通过了 266 个场景。近期认证示例使用 SDK 的时间窗口检查。签名令牌中的认证时间为负数、2⁵³ 或空值时，网关均返回 403，上游收到零次请求。[rc.27 联调结果](verification/authentication-age-results.json)
+
 ## 性能复现
 
 ```sh
@@ -602,5 +606,3 @@ python3 verification/run.py --samples 2000 --concurrency 8 --output _build/envoy
 脚本在相同 Envoy 配置、上游和请求下比较同步租户策略与关闭外部鉴权的结果。每组预热后，经 8 个客户端并发发送 2,000 个请求。仓库保存的 `linux-results.json` 是 rc.1 的本机回环基线，包含 Envoy 和 Python 测试上游的耗时。[同步策略基线](verification/linux-results.json) · [Linux CI](https://github.com/python123-ops/envoy_ext_authz/actions/workflows/verify.yml)
 
 本项目采用 Apache-2.0 许可证。[LICENSE](LICENSE)
-
-rc.26 在 Envoy 1.40.2 上通过了 263 个场景。启用拒绝响应缓存控制后，GET 的 401、403 和 HEAD 的 401 均携带一条 `Cache-Control: no-store`，正文字节数均为零。两个 401 同时携带 Bearer 认证提示。获准请求到达上游，策略故障返回 503。[rc.26 联调结果](verification/denial-cache-results.json)

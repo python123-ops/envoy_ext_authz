@@ -123,3 +123,51 @@ test "duplicated selected list claims and duplicated Value kinds fail closed" {
     assert_true(rejected)
   }
 }
+
+///|
+test "authentication age uses an inclusive integer window on the selected auth_time" {
+  let fields : JwtFields = { strings: {}, lists: {}, numbers: {}, bools: {}, }
+  fields.numbers["iat"] = 1000.0
+  assert_false(
+    fields.authenticated_within(now_seconds=1000UL, max_age_seconds=300UL),
+  )
+  for
+    (value, expected) in [
+      (700.0, true),
+      (699.0, false),
+      (1000.0, true),
+      (1001.0, false),
+      (999.5, false),
+      (-1.0, false),
+    ] {
+    fields.numbers["auth_time"] = value
+    assert_eq(
+      fields.authenticated_within(now_seconds=1000UL, max_age_seconds=300UL),
+      expected,
+    )
+  }
+  fields.numbers["auth_time"] = 0.0
+  assert_true(fields.authenticated_within(now_seconds=0UL, max_age_seconds=0UL))
+  assert_false(
+    fields.authenticated_within(now_seconds=1UL, max_age_seconds=0UL),
+  )
+}
+
+///|
+test "authentication age compares a large server clock without rounding" {
+  let fields : JwtFields = {
+    strings: {},
+    lists: {},
+    numbers: { "auth_time": 9007199254740991.0 },
+    bools: {},
+  }
+  let now = 9007199254740993UL
+  assert_false(
+    fields.authenticated_within(now_seconds=now, max_age_seconds=1UL),
+  )
+  assert_true(fields.authenticated_within(now_seconds=now, max_age_seconds=2UL))
+  fields.numbers["auth_time"] = 9007199254740992.0
+  assert_false(
+    fields.authenticated_within(now_seconds=now, max_age_seconds=2UL),
+  )
+}

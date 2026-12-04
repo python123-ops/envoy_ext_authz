@@ -240,12 +240,3 @@ fn tenant_policy() -> (@authz.Request) -> @authz.Decision {
     }
   }
 }
-
-///|
-fn recently_authenticated(auth_time : Double?, now_seconds : Double) -> Bool {
-  guard auth_time is Some(seconds) else { return false }
-  seconds >= 0.0 &&
-  seconds == seconds.floor() &&
-  seconds <= now_seconds &&
-  now_seconds - seconds <= 300.0
-}

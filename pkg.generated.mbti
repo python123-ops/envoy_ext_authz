@@ -105,6 +105,7 @@ pub(all) enum Decision {
 pub struct JwtFields {
   // private fields
 }
+pub fn JwtFields::authenticated_within(Self, now_seconds~ : UInt64, max_age_seconds~ : UInt64) -> Bool
 pub fn JwtFields::boolean(Self, String) -> Bool?
 pub fn JwtFields::number(Self, String) -> Double?
 pub fn JwtFields::string(Self, String) -> String?

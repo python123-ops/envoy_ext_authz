@@ -987,7 +987,8 @@ def verify_recent_auth(args, directory, upstream, envoy, key, valid):
         recent = {**valid, "auth_time": now - 30}
         check("recent authentication grants order read", 200, recent, user="alice")
         for label, value in (("old", now - 600), ("future", now + 600), ("fractional", now - 0.5),
-                             ("string", str(now)), ("boolean", True)):
+                             ("string", str(now)), ("boolean", True), ("negative", -1),
+                             ("unsafe integer", 2**53), ("null", None)):
             check("recent authentication rejects " + label, 403, {**valid, "auth_time": value})
         check("issue time cannot replace authentication time", 403, {**valid, "iat": now},
               headers={"x-auth-time": str(now)})

@@ -215,9 +215,9 @@ async fn main {
     [_, "recent-auth"] =>
       @authz.Service::with_jwt_fields(
         (request, _, fields) => {
-          guard recently_authenticated(
-              fields.number("auth_time"),
-              (@env.now() / 1000UL).to_double(),
+          guard fields.authenticated_within(
+              now_seconds=@env.now() / 1000UL,
+              max_age_seconds=300UL,
             ) &&
             jwt_order_user(
               request,

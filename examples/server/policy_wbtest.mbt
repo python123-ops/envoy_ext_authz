@@ -300,14 +300,3 @@ test "unusable route configuration stays denied despite client headers" {
     assert_denied(route_policy(alice, context), 403)
   }
 }
-
-///|
-test "order authentication age includes both window endpoints" {
-  for value in [1000.0, 700.0] {
-    assert_true(recently_authenticated(Some(value), 1000.0))
-  }
-  for value in [699.0, 1001.0, 999.5, -1.0] {
-    assert_false(recently_authenticated(Some(value), 1000.0))
-  }
-  assert_false(recently_authenticated(None, 1000.0))
-}

@@ -20,6 +20,25 @@ pub fn JwtFields::number(self : JwtFields, name : String) -> Double? {
 }
 
 ///|
+/// Check the selected auth_time against an inclusive age limit in Unix seconds.
+/// Supply the current server time. Missing, fractional, future, and out-of-range
+/// values fail the check. Envoy represents numeric claims as binary64.
+pub fn JwtFields::authenticated_within(
+  self : JwtFields,
+  now_seconds~ : UInt64,
+  max_age_seconds~ : UInt64,
+) -> Bool {
+  guard self.number("auth_time") is Some(value) &&
+    value >= 0.0 &&
+    value <= 9007199254740991.0 &&
+    value == value.floor() else {
+    return false
+  }
+  let timestamp = value.to_uint64()
+  timestamp <= now_seconds && now_seconds - timestamp <= max_age_seconds
+}
+
+///|
 /// Read a selected JSON boolean. Missing and differently typed claims return None.
 pub fn JwtFields::boolean(self : JwtFields, name : String) -> Bool? {
   self.bools.get(name)
