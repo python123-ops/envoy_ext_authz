@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.31` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.31 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.31` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.32` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.32 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.32` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -632,10 +632,20 @@ rc.31 在 Envoy 1.40.2 上通过了 290 个场景。两项授权检查同时等�
 
 ## 性能复现
 
+在 Linux 上构建示例并运行成对压测：
+
 ```sh
-python3 verification/run.py --samples 2000 --concurrency 8 --output _build/envoy-latency.json
+moon build --target native --release examples/server
+python3 verification/run.py --benchmark-rounds 4 --samples 2000 --concurrency 8 --output _build/envoy-latency.json
 ```
 
-脚本在相同 Envoy 配置、上游和请求下比较同步租户策略与关闭外部鉴权的结果。每组预热后，经 8 个客户端并发发送 2,000 个请求。仓库保存的 `linux-results.json` 是 rc.1 的本机回环基线，包含 Envoy 和 Python 测试上游的耗时。[同步策略基线](verification/linux-results.json) · [Linux CI](https://github.com/python123-ops/envoy_ext_authz/actions/workflows/verify.yml)
+每轮分别测试启用同步租户鉴权和关闭 ext_authz 的网关，两组的先后顺序逐轮交替。每组重新启动 Envoy，先预热 64 次，再由 8 个客户端发送 2,000 次请求。计时覆盖客户端到网关、Python 测试上游及响应校验。脚本逐次检查 HTTP 状态和上游返回的身份。省略 `--benchmark-rounds` 可运行完整联调，`--samples` 大于零时额外测量一组开启与关闭鉴权的请求。
+
+rc.32 在 WSL2 回环环境、Envoy 1.40.2、两个 Envoy 工作线程下完成 4 轮，共记录 16,000 次请求，错误数为零。下表取四轮各组指标的中位数。原始报告保存了每轮耗时和逐请求延迟。本次短测可用于同环境版本间对照；持续负载与跨主机部署需要单独测量。[本次原始结果](verification/paired-benchmark-results.json) · [rc.1 同步策略基线](verification/linux-results.json)
+
+| 网关配置 | 吞吐（请求/秒） | P95（ms） | P99（ms） |
+|---|---:|---:|---:|
+| 开启租户鉴权 | 3,419.8 | 3.709 | 4.518 |
+| 关闭外部鉴权 | 3,686.8 | 3.510 | 4.313 |
 
 本项目采用 Apache-2.0 许可证。[LICENSE](LICENSE)

@@ -1655,6 +1655,7 @@ def benchmark(count, workers, expected_identity):
     errors = sum(n for _, n in groups)
     return {
         "requests": count, "concurrency": workers, "errors": errors,
+        "elapsed_seconds": elapsed, "warmup_requests": 8 * workers,
         "error_rate": errors / count, "requests_per_second": round(count / elapsed, 2),
         "p95_ms": ordered[math.ceil(count * 0.95) - 1] / 1000,
         "p99_ms": ordered[math.ceil(count * 0.99) - 1] / 1000,
@@ -1662,10 +1663,41 @@ def benchmark(count, workers, expected_identity):
     }
 
 
-def verify(args, tmp, upstream):
+def envoy_command(args):
     envoy = [args.envoy, "--disable-hot-restart", "--concurrency", "2", "-l", "warn", "-c"]
     if os.sep in envoy[0]:
         envoy[0] = str(Path(envoy[0]).resolve())
+    return envoy
+
+
+def baseline_config(tmp):
+    config = yaml.safe_load(CONFIG.read_text())
+    manager = http_manager(config)
+    manager["http_filters"] = [f for f in manager["http_filters"]
+                               if f["name"] != "envoy.filters.http.ext_authz"]
+    baseline = tmp / "baseline.yaml"
+    baseline.write_text(yaml.safe_dump(config))
+    return baseline
+
+
+def benchmark_rounds(args, tmp):
+    envoy = envoy_command(args)
+    baseline = baseline_config(tmp)
+    results = {}
+    with running([str(args.server), "tenant"], tmp / "tenant.log", 19001):
+        for index in range(args.benchmark_rounds):
+            order = ("enabled", "disabled") if index % 2 == 0 else ("disabled", "enabled")
+            for mode in order:
+                name = f"round_{index + 1}_{mode}"
+                config = CONFIG if mode == "enabled" else baseline
+                identity = ["alice"] if mode == "enabled" else []
+                with running(envoy + [str(config)], tmp / f"{name}.log", 19000):
+                    results[name] = benchmark(args.samples, args.concurrency, identity)
+    return results
+
+
+def verify(args, tmp, upstream):
+    envoy = envoy_command(args)
     cases = []
     measurements = {}
     for mode in ("simple", "tenant", "async", "route", "bearer"):
@@ -1764,12 +1796,7 @@ def verify(args, tmp, upstream):
     cases.extend(verify_recent_auth(args, jwt_directory, upstream, envoy, key, valid))
     cases.extend(verify_recent_mfa(args, jwt_directory, upstream, envoy, key, valid))
     if args.samples:
-        config = yaml.safe_load(CONFIG.read_text())
-        manager = http_manager(config)
-        manager["http_filters"] = [f for f in manager["http_filters"]
-                                   if f["name"] != "envoy.filters.http.ext_authz"]
-        baseline = tmp / "baseline.yaml"
-        baseline.write_text(yaml.safe_dump(config))
+        baseline = baseline_config(tmp)
         with running(envoy + [str(baseline)], tmp / "baseline.log", 19000):
             measurements["disabled"] = benchmark(args.samples, args.concurrency, [])
     return cases, measurements
@@ -1810,14 +1837,21 @@ def main():
     parser.add_argument("--server", type=Path, default=Path("_build/native/release/build/examples/server/server.exe"))
     parser.add_argument("--samples", type=int, default=0)
     parser.add_argument("--concurrency", type=int, default=8)
+    parser.add_argument("--benchmark-rounds", type=int, default=0,
+                        help="run only paired benchmark rounds, alternating which mode runs first")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    args.server = args.server.resolve(strict=True)
     if args.samples < 0 or args.concurrency < 1:
         parser.error("samples must be nonnegative and concurrency positive")
+    if args.benchmark_rounds < 0 or (args.benchmark_rounds and args.samples < args.concurrency):
+        parser.error("paired benchmarking needs positive rounds and at least one sample per worker")
+    args.server = args.server.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="ext-authz-") as tmp:
         with business_upstream(19002, Upstream) as upstream:
-            cases, measurements = verify(args, Path(tmp), upstream)
+            if args.benchmark_rounds:
+                cases, measurements = [], benchmark_rounds(args, Path(tmp))
+            else:
+                cases, measurements = verify(args, Path(tmp), upstream)
     report = {
         **build_environment(args.envoy),
         "server_sha256": hashlib.sha256(args.server.read_bytes()).hexdigest(),
@@ -1829,6 +1863,8 @@ def main():
         "reproduce": f"moon build --target native --release examples/server && python3 verification/run.py --samples {args.samples} --concurrency {args.concurrency}",
         "cases": cases, "benchmark": measurements,
     }
+    if args.benchmark_rounds:
+        report["reproduce"] += f" --benchmark-rounds {args.benchmark_rounds}"
     if args.output:
         args.output.write_text(json.dumps(report, ensure_ascii=False) + "\n")
     for case in cases:
