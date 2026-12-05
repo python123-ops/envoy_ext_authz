@@ -58,6 +58,37 @@ async fn main {
     @transport.new_server(service).serve(host="127.0.0.1", port=19001, tls~)
     return
   }
+  if args is [_, "shared-capacity", first, second] {
+    let a = parse_readiness_port(first)
+    let b = parse_readiness_port(second)
+    guard a != b else { fail("Listener ports must be distinct") }
+    let capacity = @transport.PolicyCapacity::new(3)
+    let policy = @authz.AsyncService::new(
+      directory_policy,
+      allowed_headers~,
+      identity_headers~,
+    )
+    let readiness = @transport.Readiness::new()
+    let primary = readiness.new_async_server(
+      policy,
+      max_in_flight=2,
+      policy_timeout_ms=4000,
+      shared_capacity=capacity,
+    )
+    let secondary = @transport.new_reloadable_async_server(
+      policy,
+      readiness~,
+      max_in_flight=2,
+      policy_timeout_ms=4000,
+      shared_capacity=capacity,
+    )
+    readiness.set_ready(true)
+    @async.any([
+      () => primary.serve(port=a),
+      () => secondary.server.serve(port=b),
+    ])
+    return
+  }
   if args is [_, "async"] || args is [_, "async", "--metrics"] {
     let service = @authz.AsyncService::new(
       directory_policy,
@@ -290,7 +321,7 @@ async fn main {
       ).without_upstream_authorization()
     _ =>
       fail(
-        "Usage: server simple | trace | bearer | bearer-no-store | problems | session | credentials | api-key | paired-credentials | tenant | async | route | principal | jwt | scopes | scope-array | roles | recent-auth | recent-mfa | order-access | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
+        "Usage: server simple | trace | bearer | bearer-no-store | problems | session | credentials | api-key | paired-credentials | tenant | async | shared-capacity <port> <port> | route | principal | jwt | scopes | scope-array | roles | recent-auth | recent-mfa | order-access | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
       )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)

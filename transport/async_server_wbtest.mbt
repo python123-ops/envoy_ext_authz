@@ -89,8 +89,10 @@ async test "an awaiting Check allows independent streams to finish; policy failu
   )
   let slow = request_prefix + b"s"
   let fast = request_prefix + b"f"
+  let budget = PolicyCapacity::new(2)
   let server = new_async_server(
     service,
+    shared_capacity=budget,
     policy_timeout_ms=5000,
     max_in_flight=2,
   )
@@ -113,6 +115,8 @@ async test "an awaiting Check allows independent streams to finish; policy failu
     defer other.close()
     assert_eq(other.client_streaming(check_path, [fast, fast]).grpc_status, 3)
     assert_eq(other.client_streaming(check_path, []).grpc_status, 3)
+    assert_eq(budget.snapshot().in_flight, 0)
+    assert_eq(budget.snapshot().peak_in_flight, 2)
   })
 }
 
@@ -136,8 +140,10 @@ async test "overload is shared across connections and the policy deadline frees 
     allowed_headers=[],
     identity_headers=[],
   )
+  let budget = PolicyCapacity::new(1)
   let server = new_async_server(
     service.with_metrics(metrics),
+    shared_capacity=budget,
     policy_timeout_ms=600,
     max_in_flight=1,
   )
@@ -158,6 +164,8 @@ async test "overload is shared across connections and the policy deadline frees 
       assert_eq(expired.grpc_status, 4)
       assert_true(expired.messages.is_empty())
       assert_true(cleaned)
+      assert_eq(budget.snapshot().in_flight, 0)
+      assert_eq(budget.snapshot().rejected, 0UL)
       assert_eq(other.unary(check_path, request_prefix + b"f").grpc_status, 0)
       let completed = metrics.snapshot()
       assert_eq(completed.cancelled, 1UL)
@@ -186,6 +194,7 @@ async test "wire deadline and a disconnected client cancel the running policy an
   )
   let server = new_async_server(
     service,
+    shared_capacity=PolicyCapacity::new(1),
     policy_timeout_ms=30000,
     max_in_flight=1,
   )

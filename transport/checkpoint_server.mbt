@@ -72,6 +72,7 @@ pub async fn[R] with_checkpoint_async_server(
   readiness? : Readiness,
   policy_timeout_ms~ : Int32 = default_policy_timeout_ms,
   max_in_flight~ : Int32 = default_max_in_flight,
+  shared_capacity? : PolicyCapacity,
 ) -> R {
   with_checkpoint(
     directory,
@@ -83,6 +84,7 @@ pub async fn[R] with_checkpoint_async_server(
         readiness?,
         policy_timeout_ms~,
         max_in_flight~,
+        shared_capacity?,
       )
     },
     run,

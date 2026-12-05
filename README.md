@@ -4,7 +4,7 @@
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.32` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.32 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.32` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.33` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.33 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.33` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -293,6 +293,25 @@ async fn run_directory_service(policy : async (@authz.Request) -> @authz.Decisio
 异步策略中的网络 I/O 支持结构化取消。客户端断开或 RPC 到期会取消等待并释放名额。CPU 密集计算需要自行让出执行权。异步 Check 通过 moonrpc 的 `Pushed` 处理器分发，授权前置检查应写入策略回调，moonrpc 的同步 unary 拦截器不参与这条调用路径。[异步传输实现](transport/async_server.mbt)
 
 下游模块若使用 `async test` 编写黑盒测试，在 `moon.mod` 中声明 `moonbitlang/async@0.22.5`，并在测试所在包的 `moon.pkg` 加入 `import { "moonbitlang/async" } for "test"`。这样本版工具链生成的 Native 测试入口能启动异步运行时。
+
+### 多个异步监听器共用后端容量
+
+如果两个监听器各允许 32 个并发检查，但它们访问的同一个权限后端最多适合承接 40 个检查，可创建一个 `PolicyCapacity::new(40)`，在创建两个服务时传入同一实例。以下函数可用于构建每个监听器。普通异步服务、带就绪探测的服务、可热更新服务、版本化服务及从检查点恢复的服务均支持 `shared_capacity`。
+
+```moonbit
+fn budgeted_order_server(
+  service : @authz.AsyncService,
+  budget : @transport.PolicyCapacity,
+) -> @transport.ReloadableServer[@authz.AsyncService] raise @transport.AsyncServerConfigError {
+  @transport.new_reloadable_async_server(service, max_in_flight=32, shared_capacity=budget)
+}
+```
+
+就绪与消息数量检查先于容量判断。监听器先检查自己的 `max_in_flight`，再尝试占用共享名额。满载时立即返回 gRPC `RESOURCE_EXHAUSTED`；示例网关将其映射为 HTTP 503。策略结束、抛错、超时或客户端取消均会释放名额。不同进程各自持有预算，部署时应按所有副本的预算总和估算后端所需容量。
+
+`budget.set_limit(n)` 即时调整上限。缩容会让已有检查继续完成，只有在途数量低于新上限时才会接收新检查。零可暂停接收，负数会返回配置错误。`budget.snapshot()` 提供当前上限、在途数、历史峰值以及因共享预算耗尽而拒绝的累计次数。监听器自身先行拒绝的请求不计入这个计数。
+
+运行 `moon run examples/server --target native -- shared-capacity 19110 19111` 启动使用同一预算的两个监听器，另一进程可使用 19112 和 19113。每个监听器上限为 2，每个进程的预算为 3。完整联调脚本会启动测试权限目录、两个鉴权进程和真实 Envoy，分别通过定向入口和带 gRPC 健康检查的负载均衡入口发送订单请求。该场景使用回环端口 19100–19104 和 19110–19113。
 
 ## 让 Envoy 路由指定权限
 
@@ -629,6 +648,10 @@ rc.29 在 Envoy 1.40.2 上通过了 283 个场景。对照服务将 `api-key` �
 rc.30 在 Envoy 1.40.2 上通过了 288 个场景。新增的五次双凭据请求中，只有同一获准用户的两项有效凭据通过检查，上游收到用户身份，两种凭据头的数量均为零。缺少任一凭据或身份不一致返回 401，有效用户无订单权限返回 403。[rc.30 联调结果](verification/consumed-credentials-results.json)
 
 rc.31 在 Envoy 1.40.2 上通过了 290 个场景。两项授权检查同时等待权限目录时，当前并发和峰值均为 2；请求全部完成后，当前并发回到 0，峰值仍为 2。[rc.31 联调结果](verification/peak-in-flight-results.json)
+
+rc.33 在 Envoy 1.40.2 上通过了 301 个联调场景。两个鉴权进程各运行两个监听器，每个进程最多同时接收 3 个检查。两个进程共接收 6 个阻塞请求，超额请求返回 503，权限目录和订单上游均收到零次额外调用。释放后，四个监听器成功转发了两个租户的 192 次请求。[完整联调结果](verification/shared-capacity-results.json)
+
+独立重复 5 轮过载和副本替换，每轮均观察到健康端点数依次为 4、2、0、2。全部离线时，每轮 12 次订单请求均得到 503；替换副本加入后，每轮 12 次均得到 200。复现时，在 Linux 构建示例后运行 `python3 verification/run.py --capacity-rounds 5 --output _build/replica-recovery.json`。[五轮逐场景结果](verification/replica-recovery-results.json)
 
 ## 性能复现
 

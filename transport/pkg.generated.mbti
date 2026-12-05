@@ -11,21 +11,21 @@ import {
 // Values
 pub fn mutual_tls(Bytes, Bytes, Bytes) -> @tls.Server raise MutualTlsError
 
-pub fn new_async_server(@envoy_ext_authz.AsyncService, policy_timeout_ms? : Int32, max_in_flight? : Int32) -> @net.GrpcServer raise AsyncServerConfigError
+pub fn new_async_server(@envoy_ext_authz.AsyncService, policy_timeout_ms? : Int32, max_in_flight? : Int32, shared_capacity? : PolicyCapacity) -> @net.GrpcServer raise AsyncServerConfigError
 
-pub fn new_reloadable_async_server(@envoy_ext_authz.AsyncService, readiness? : Readiness, policy_timeout_ms? : Int32, max_in_flight? : Int32) -> ReloadableServer[@envoy_ext_authz.AsyncService] raise AsyncServerConfigError
+pub fn new_reloadable_async_server(@envoy_ext_authz.AsyncService, readiness? : Readiness, policy_timeout_ms? : Int32, max_in_flight? : Int32, shared_capacity? : PolicyCapacity) -> ReloadableServer[@envoy_ext_authz.AsyncService] raise AsyncServerConfigError
 
 pub fn new_reloadable_server(@envoy_ext_authz.Service, readiness? : Readiness) -> ReloadableServer[@envoy_ext_authz.Service]
 
 pub fn new_server(@envoy_ext_authz.Service) -> @net.GrpcServer
 
-pub fn new_versioned_async_server(@envoy_ext_authz.AsyncService, revision~ : UInt64, readiness? : Readiness, policy_timeout_ms? : Int32, max_in_flight? : Int32) -> VersionedServer[@envoy_ext_authz.AsyncService] raise AsyncServerConfigError
+pub fn new_versioned_async_server(@envoy_ext_authz.AsyncService, revision~ : UInt64, readiness? : Readiness, policy_timeout_ms? : Int32, max_in_flight? : Int32, shared_capacity? : PolicyCapacity) -> VersionedServer[@envoy_ext_authz.AsyncService] raise AsyncServerConfigError
 
 pub fn new_versioned_server(@envoy_ext_authz.Service, revision~ : UInt64, readiness? : Readiness) -> VersionedServer[@envoy_ext_authz.Service]
 
 pub async fn serve(@envoy_ext_authz.Service, host? : String, port? : Int32) -> Unit
 
-pub async fn[R] with_checkpoint_async_server(String, (Bytes) -> @envoy_ext_authz.AsyncService raise, async (CheckpointServer[@envoy_ext_authz.AsyncService]) -> R, readiness? : Readiness, policy_timeout_ms? : Int32, max_in_flight? : Int32) -> R
+pub async fn[R] with_checkpoint_async_server(String, (Bytes) -> @envoy_ext_authz.AsyncService raise, async (CheckpointServer[@envoy_ext_authz.AsyncService]) -> R, readiness? : Readiness, policy_timeout_ms? : Int32, max_in_flight? : Int32, shared_capacity? : PolicyCapacity) -> R
 
 pub async fn[R] with_checkpoint_server(String, (Bytes) -> @envoy_ext_authz.Service raise, async (CheckpointServer[@envoy_ext_authz.Service]) -> R, readiness? : Readiness) -> R
 
@@ -73,6 +73,20 @@ pub async fn CheckpointStore::initialize(String, PolicySnapshot) -> Self
 pub async fn CheckpointStore::open(String) -> Self
 pub async fn CheckpointStore::save_if_newer(Self, PolicySnapshot) -> PolicyUpdate
 
+pub struct PolicyCapacity {
+  // private fields
+}
+pub fn PolicyCapacity::new(Int32) -> Self raise AsyncServerConfigError
+pub fn PolicyCapacity::set_limit(Self, Int32) -> Unit raise AsyncServerConfigError
+pub fn PolicyCapacity::snapshot(Self) -> PolicyCapacitySnapshot
+
+pub struct PolicyCapacitySnapshot {
+  limit : Int32
+  in_flight : Int32
+  peak_in_flight : Int32
+  rejected : UInt64
+}
+
 pub(all) struct PolicySnapshot {
   revision : UInt64
   payload : Bytes
@@ -89,7 +103,7 @@ pub struct Readiness {
   // private fields
 }
 pub fn Readiness::new() -> Self
-pub fn Readiness::new_async_server(Self, @envoy_ext_authz.AsyncService, policy_timeout_ms? : Int32, max_in_flight? : Int32) -> @net.GrpcServer raise AsyncServerConfigError
+pub fn Readiness::new_async_server(Self, @envoy_ext_authz.AsyncService, policy_timeout_ms? : Int32, max_in_flight? : Int32, shared_capacity? : PolicyCapacity) -> @net.GrpcServer raise AsyncServerConfigError
 pub fn Readiness::new_server(Self, @envoy_ext_authz.Service) -> @net.GrpcServer
 pub fn Readiness::retire(Self) -> Unit
 pub fn Readiness::set_ready(Self, Bool) -> Unit

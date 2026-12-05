@@ -1,0 +1,130 @@
+///|
+test "shared capacity rejects invalid limits without changing active reservations" {
+  let invalid = Ok(PolicyCapacity::new(-1)) catch { e => Err(e) }
+  assert_true(invalid is Err(InvalidMaxInFlight))
+  let cap = PolicyCapacity::new(1)
+  assert_true(cap.try_acquire())
+  let failed = Ok(cap.set_limit(-1)) catch { e => Err(e) }
+  assert_true(failed is Err(InvalidMaxInFlight))
+  assert_eq(cap.snapshot().limit, 1)
+  assert_eq(cap.snapshot().in_flight, 1)
+  cap.release()
+}
+
+///|
+test "shrinking below occupancy waits until there is room and preserves peak" {
+  let cap = PolicyCapacity::new(2)
+  assert_true(cap.try_acquire() && cap.try_acquire())
+  let full = cap.snapshot()
+  cap.set_limit(1)
+  assert_false(cap.try_acquire())
+  cap.release()
+  assert_false(cap.try_acquire())
+  cap.release()
+  assert_true(cap.try_acquire())
+  cap.set_limit(0)
+  cap.release()
+  assert_false(cap.try_acquire())
+  cap.set_limit(2147483647)
+  assert_true(cap.try_acquire())
+  cap.release()
+  assert_eq(full.in_flight, 2)
+  assert_eq(full.rejected, 0UL)
+  assert_eq(cap.snapshot().peak_in_flight, 2)
+  assert_eq(cap.snapshot().rejected, 3UL)
+}
+
+///|
+async test "readiness precedes shared capacity and a paused versioned listener can resume" {
+  let service = @authz.AsyncService::new(_ => Allow([]), allowed_headers=[], identity_headers=[])
+  let budget = PolicyCapacity::new(0)
+  let readiness = Readiness::new()
+  let live = new_versioned_async_server(
+    service,
+    revision=0UL,
+    readiness~,
+    shared_capacity=budget,
+  )
+  with_async_channel(live.server, (channel, _) => {
+    let req = request_prefix + b"f"
+    assert_eq(channel.unary(check_path, req).grpc_status, 14)
+    assert_eq(budget.snapshot().rejected, 0UL)
+    readiness.set_ready(true)
+    assert_eq(channel.unary(check_path, req).grpc_status, 8)
+    assert_eq(live.replace_if_newer(service, revision=1UL), Applied)
+    assert_eq(channel.unary(check_path, req).grpc_status, 8)
+    budget.set_limit(1)
+    assert_eq(channel.unary(check_path, req).grpc_status, 0)
+    assert_eq(budget.snapshot().in_flight, 0)
+    assert_eq(budget.snapshot().rejected, 2UL)
+  })
+}
+
+///|
+async test "shrinking a live shared budget preserves admitted work across policy reload" {
+  let entered = @async.Semaphore(1, initial_value=0)
+  let release = @async.Semaphore(1, initial_value=0)
+  let old = @authz.AsyncService::new(
+    _ => {
+      entered.release()
+      release.acquire()
+      Allow([])
+    },
+    allowed_headers=[],
+    identity_headers=[],
+  )
+  let next = @authz.AsyncService::new(_ => Deny(403), allowed_headers=[], identity_headers=[])
+  let cap = PolicyCapacity::new(2)
+  let live = new_reloadable_async_server(
+    old,
+    shared_capacity=cap,
+    policy_timeout_ms=6000,
+  )
+  with_async_channel(live.server, (channel, _) => {
+    @async.with_task_group(group => {
+      let req = request_prefix + b"x"
+      let pending = group.spawn(() => channel.unary(check_path, req))
+      entered.acquire()
+      cap.set_limit(0)
+      live.replace_service(next)
+      assert_eq(channel.unary(check_path, req).grpc_status, 8)
+      cap.set_limit(1)
+      assert_eq(channel.unary(check_path, req).grpc_status, 8)
+      cap.set_limit(2)
+      assert_eq(channel.unary(check_path, req).one(), versioned_deny_reply)
+      release.release()
+      assert_eq(pending.wait().one(), versioned_allow_reply)
+      assert_eq(cap.snapshot().in_flight, 0)
+      assert_eq(cap.snapshot().peak_in_flight, 2)
+    })
+  })
+}
+
+///|
+async test "checkpoint replacement retains paused admission and restored policy can use a fresh budget" {
+  let directory = @fs.tmpdir(prefix="authz-capacity-")
+  defer @fs.rmdir(directory, recursive=true)
+  CheckpointStore::initialize(directory, { revision: 0UL, payload: b"allow", }).close()
+  let build = (payload : Bytes) => {
+    let decision = build_checkpoint_decision(payload)
+    @authz.AsyncService::new(_ => decision, allowed_headers=[], identity_headers=[])
+  }
+  let req = request_prefix + b"x"
+  let paused = PolicyCapacity::new(0)
+  with_checkpoint_async_server(directory, build, shared_capacity=paused, live => {
+    with_async_channel(live.server, (channel, _) => {
+      assert_eq(channel.unary(check_path, req).grpc_status, 8)
+      assert_eq(live.apply({ revision: 1UL, payload: b"deny", }), Applied)
+      assert_eq(channel.unary(check_path, req).grpc_status, 8)
+    })
+  })
+  let fresh = PolicyCapacity::new(1)
+  with_checkpoint_async_server(directory, build, shared_capacity=fresh, live => {
+    with_async_channel(live.server, (channel, _) => {
+      assert_eq(live.current_revision(), 1UL)
+      assert_eq(channel.unary(check_path, req).one(), versioned_deny_reply)
+    })
+  })
+  assert_eq(paused.snapshot().rejected, 2UL)
+  assert_eq(fresh.snapshot().rejected, 0UL)
+}

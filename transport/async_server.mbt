@@ -54,8 +54,15 @@ pub fn new_async_server(
   service : @authz.AsyncService,
   policy_timeout_ms~ : Int32 = default_policy_timeout_ms,
   max_in_flight~ : Int32 = default_max_in_flight,
+  shared_capacity? : PolicyCapacity,
 ) -> @grpc.GrpcServer raise AsyncServerConfigError {
-  make_async_server(() => service, None, policy_timeout_ms, max_in_flight)
+  make_async_server(
+    () => service,
+    None,
+    policy_timeout_ms,
+    max_in_flight,
+    shared_capacity,
+  )
 }
 
 ///|
@@ -64,6 +71,7 @@ fn make_async_server(
   readiness : Readiness?,
   policy_timeout_ms : Int32,
   max_in_flight : Int32,
+  shared_capacity : PolicyCapacity?,
 ) -> @grpc.GrpcServer raise AsyncServerConfigError {
   guard policy_timeout_ms > 0 else { raise InvalidPolicyTimeout }
   guard max_in_flight > 0 else { raise InvalidMaxInFlight }
@@ -75,7 +83,8 @@ fn make_async_server(
       guard admit_check(readiness, ctx, requests.length()) else {
         return (out.finish)()
       }
-      guard in_flight < max_in_flight else {
+      guard in_flight < max_in_flight &&
+        !(shared_capacity is Some(budget) && !budget.try_acquire()) else {
         ctx.fail(
           @wire.Status::ResourceExhausted.code(),
           "authorization policy is busy",
@@ -86,6 +95,9 @@ fn make_async_server(
         in_flight += 1
         defer {
           in_flight -= 1
+          if shared_capacity is Some(budget) {
+            budget.release()
+          }
         }
         let service = current_service()
         timed_check(service, ctx, requests[0], policy_timeout_ms)

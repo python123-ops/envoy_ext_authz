@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import copy
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import hashlib
@@ -88,7 +89,7 @@ class DirectoryHandler(BaseHTTPRequestHandler):
             directory.received_credentials = True
         if self.path == "/allow/alice" and not directory.release_alice.is_set():
             directory.alice_waiting.release()
-            directory.release_alice.wait(3)
+            directory.release_alice.wait(directory.hold_timeout)
         status, body = directory.entries.get(self.path, (404, b""))
         self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
@@ -103,10 +104,11 @@ class DirectoryHandler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def permission_directory():
+def permission_directory(hold_timeout=3):
     with ThreadingHTTPServer(("127.0.0.1", 19003), DirectoryHandler) as directory:
         directory.entries = {"/allow/alice": (200, b"acme"), "/allow/bob": (200, b"other")}
         directory.lookups = []
+        directory.hold_timeout = hold_timeout
         directory.received_credentials = False
         directory.alice_waiting = threading.Semaphore(0)
         directory.release_alice = threading.Event()
@@ -310,6 +312,134 @@ def verify_route(upstream, envoy, tmp):
                                     path="/orders/view", headers=alice))
         cases.append(verify_request(upstream, "manager can use reconfigured route", 200,
                                     path="/orders/view", headers=bob, user="bob"))
+    return cases
+
+
+def verify_shared_capacity(args, tmp, upstream, envoy):
+    # Pin each gateway entry to a distinct gRPC listener for deterministic admission checks.
+    config = yaml.safe_load(CONFIG.read_text())
+    resources = config["static_resources"]
+    listener = resources["listeners"].pop()
+    authz = next(c for c in resources["clusters"] if c["name"] == "authz")
+    resources["clusters"].remove(authz)
+    endpoints = []
+    for index in range(4):
+        cluster = copy.deepcopy(authz)
+        name = f"authz_{index}"
+        cluster["name"] = cluster["load_assignment"]["cluster_name"] = name
+        endpoint = cluster["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]
+        endpoint["address"]["socket_address"]["port_value"] = 19110 + index
+        endpoints.append(copy.deepcopy(cluster["load_assignment"]["endpoints"][0]["lb_endpoints"][0]))
+        resources["clusters"].append(cluster)
+        gateway = copy.deepcopy(listener)
+        gateway["name"] = f"orders_{index}"
+        gateway["address"]["socket_address"]["port_value"] = 19100 + index
+        manager = gateway["filter_chains"][0]["filters"][0]["typed_config"]
+        manager["stat_prefix"] = gateway["name"]
+        ext = next(f["typed_config"] for f in manager["http_filters"] if f["name"] == "envoy.filters.http.ext_authz")
+        ext["grpc_service"]["envoy_grpc"]["cluster_name"] = name
+        ext["grpc_service"]["timeout"] = "6s"
+        resources["listeners"].append(gateway)
+    authz["load_assignment"]["endpoints"][0]["lb_endpoints"] = endpoints
+    configure_health_probe(config, authz, {
+        "grpc_health_check": {"service_name": "envoy.service.auth.v3.Authorization"},
+    })
+    resources["clusters"].append(authz)
+    listener["address"]["socket_address"]["port_value"] = 19104
+    resources["listeners"].append(listener)
+    path = tmp / "shared-capacity.yaml"
+    path.write_text(yaml.safe_dump(config))
+    cases = []
+
+    def request(index, user="alice"):
+        conn = http.client.HTTPConnection("127.0.0.1", 19100 + index, timeout=8)
+        try:
+            route = ORDER if user == "alice" else "/tenants/other/orders/1"
+            response, body = call(conn, route, {"Authorization": f"Bearer {user}-demo"})
+            if response.status == 200 and json.loads(body) != [user]:
+                raise AssertionError("wrong upstream identity on shared listener")
+            return response.status
+        finally:
+            conn.close()
+
+    with ExitStack() as stack:
+        directory = stack.enter_context(permission_directory(hold_timeout=8))
+        replicas = []
+        for i in (0, 2):
+            ports = [str(19110 + i), str(19111 + i)]
+            replicas.append(stack.enter_context(running([str(args.server), "shared-capacity", *ports],
+                                                        tmp / f"capacity-{i}.log", int(ports[0]))))
+        admin_file = tmp / "capacity-admin.addr"
+        command = envoy + [str(path), "--admin-address-path", str(admin_file)]
+        stack.enter_context(running(command, tmp / "capacity-envoy.log", 19100))
+        admin_port = int(admin_file.read_text().strip().rsplit(":", 1)[1])
+
+        def verify_pool(healthy, label):
+            wait_for_health(admin_port, healthy)
+            before = upstream.requests
+            status = 200 if healthy else 503
+            for _ in range(12):
+                if request(4) != status:
+                    raise AssertionError(label)
+            arrived = upstream.requests - before
+            if arrived != (12 if healthy else 0):
+                raise AssertionError(label)
+            cases.append({"case": label, "healthy_endpoints": healthy, "requests": 12,
+                          "http": status, "upstream_requests": arrived})
+
+        verify_pool(4, "both replica pairs enter the gateway pool")
+        def denied(index, label):
+            arrived, lookups = upstream.requests, len(directory.lookups)
+            status = request(index, "bob")
+            if status != 503 or upstream.requests != arrived or len(directory.lookups) != lookups:
+                raise AssertionError(label)
+            cases.append({"case": label, "http": status, "directory_lookups": 0, "upstream_requests": 0})
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            pending = []
+            directory.release_alice.clear()
+            before = upstream.requests
+            try:
+                for index in (0, 0, 1, 2, 2, 3):
+                    pending.append(pool.submit(request, index))
+                    if not directory.alice_waiting.acquire(timeout=2):
+                        raise AssertionError("admitted request did not reach the directory")
+                    if len(pending) == 2:
+                        denied(0, "listener rejects a third check with replica capacity available")
+                    if len(pending) == 3:
+                        denied(1, "replica A rejects at its shared limit")
+                denied(3, "replica B independently enforces its shared limit")
+                if any(task.done() for task in pending) or upstream.requests != before:
+                    raise AssertionError("expected all six admitted requests to remain in flight")
+            finally:
+                directory.release_alice.set()
+            if [f.result() for f in pending] != [200] * 6 or upstream.requests - before != 6:
+                raise AssertionError("six reserved checks did not finish")
+            cases.append({"case": "two replica budgets admit six blocked checks", "upstream_requests": 6})
+
+            def cycle(index):
+                for n in range(48):
+                    if request(index, "bob" if n % 2 else "alice") != 200:
+                        raise AssertionError("shared capacity did not recover")
+            before = upstream.requests
+            list(pool.map(cycle, range(4)))
+            if upstream.requests - before != 192:
+                raise AssertionError("incorrect post-saturation upstream count")
+            cases.append({"case": "four listeners reuse released slots for both tenants", "upstream_requests": 192})
+        replicas[0].terminate()
+        replicas[0].wait(timeout=5)
+        denied(0, "terminated replica fails closed")
+        before = upstream.requests
+        if request(3) != 200 or upstream.requests != before + 1:
+            raise AssertionError("surviving replica unavailable")
+        cases.append({"case": "surviving replica serves after peer termination", "upstream_requests": 1})
+        verify_pool(2, "gateway routes to surviving replica after loss of its peer")
+        replicas[1].terminate()
+        replicas[1].wait(timeout=5)
+        verify_pool(0, "gateway fails closed after both replicas exit")
+        stack.enter_context(running([str(args.server), "shared-capacity", "19110", "19111"],
+                                    tmp / "capacity-restart.log", 19110))
+        verify_pool(2, "replacement replica rejoins the gateway pool")
     return cases
 
 
@@ -1771,6 +1901,7 @@ def verify(args, tmp, upstream):
                 if marker not in details:
                     raise AssertionError(f"missing Envoy log evidence: {marker}")
     cases.extend(verify_readiness(args, tmp, upstream, envoy))
+    cases.extend(verify_shared_capacity(args, tmp, upstream, envoy))
     directory = tmp / "mtls"
     directory.mkdir(mode=0o700)
     issue_test_certificates(directory)
@@ -1839,16 +1970,27 @@ def main():
     parser.add_argument("--concurrency", type=int, default=8)
     parser.add_argument("--benchmark-rounds", type=int, default=0,
                         help="run only paired benchmark rounds, alternating which mode runs first")
+    parser.add_argument("--capacity-rounds", type=int, default=0,
+                        help="run only multi-replica saturation and recovery checks this many times")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.samples < 0 or args.concurrency < 1:
         parser.error("samples must be nonnegative and concurrency positive")
+    if args.capacity_rounds < 0 or (args.capacity_rounds and (args.samples or args.benchmark_rounds)):
+        parser.error("capacity rounds must be nonnegative and run separately from benchmarks")
     if args.benchmark_rounds < 0 or (args.benchmark_rounds and args.samples < args.concurrency):
         parser.error("paired benchmarking needs positive rounds and at least one sample per worker")
     args.server = args.server.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="ext-authz-") as tmp:
         with business_upstream(19002, Upstream) as upstream:
-            if args.benchmark_rounds:
+            if args.capacity_rounds:
+                cases, measurements = [], {}
+                for n in range(1, args.capacity_rounds + 1):
+                    directory = Path(tmp) / str(n)
+                    directory.mkdir()
+                    results = verify_shared_capacity(args, directory, upstream, envoy_command(args))
+                    cases.extend({**case, "round": n} for case in results)
+            elif args.benchmark_rounds:
                 cases, measurements = [], benchmark_rounds(args, Path(tmp))
             else:
                 cases, measurements = verify(args, Path(tmp), upstream)
@@ -1865,6 +2007,8 @@ def main():
     }
     if args.benchmark_rounds:
         report["reproduce"] += f" --benchmark-rounds {args.benchmark_rounds}"
+    if args.capacity_rounds:
+        report["reproduce"] += f" --capacity-rounds {args.capacity_rounds}"
     if args.output:
         args.output.write_text(json.dumps(report, ensure_ascii=False) + "\n")
     for case in cases:

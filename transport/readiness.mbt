@@ -52,6 +52,13 @@ pub fn Readiness::new_async_server(
   service : @authz.AsyncService,
   policy_timeout_ms~ : Int32 = default_policy_timeout_ms,
   max_in_flight~ : Int32 = default_max_in_flight,
+  shared_capacity? : PolicyCapacity,
 ) -> @grpc.GrpcServer raise AsyncServerConfigError {
-  make_async_server(() => service, Some(self), policy_timeout_ms, max_in_flight)
+  make_async_server(
+    () => service,
+    Some(self),
+    policy_timeout_ms,
+    max_in_flight,
+    shared_capacity,
+  )
 }

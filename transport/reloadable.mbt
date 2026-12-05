@@ -35,6 +35,7 @@ pub fn new_reloadable_async_server(
   readiness? : Readiness,
   policy_timeout_ms~ : Int32 = default_policy_timeout_ms,
   max_in_flight~ : Int32 = default_max_in_flight,
+  shared_capacity? : PolicyCapacity,
 ) -> ReloadableServer[@authz.AsyncService] raise AsyncServerConfigError {
   let mut current = initial
   let server = make_async_server(
@@ -42,6 +43,7 @@ pub fn new_reloadable_async_server(
     readiness,
     policy_timeout_ms,
     max_in_flight,
+    shared_capacity,
   )
   { server, set_service: next => current = next, }
 }
