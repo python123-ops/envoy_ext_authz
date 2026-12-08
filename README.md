@@ -2,6 +2,19 @@
 
 在 MoonBit 中实现授权策略，由 Envoy 在转发请求前执行。这个 SDK 实现原生 v3 gRPC 方法 `/envoy.service.auth.v3.Authorization/Check`。示例让 Alice 读取 Acme 的订单，让 Bob 读取另一个租户的订单，并把经过验证的身份写入上游请求。[Envoy 协议](https://www.envoyproxy.io/docs/envoy/latest/api-v3/service/auth/v3/external_auth.proto)
 
+## 运行租户隔离演示
+
+在 Linux 上使用仓库 CI 固定的 MoonBit Native 工具链和 Envoy 1.40.2，安装 Python 3、PyYAML、curl 和 OpenSSL 后，在仓库根目录运行：
+
+```sh
+moon build --target native --release examples/server
+python3 verification/run.py --demo --output _build/tenant-demo.json
+```
+
+脚本依次启动测试上游、MoonPolicyKit 订单策略和真实 Envoy，使用回环端口 19000–19002。六次请求依次验证 Alice 读取本租户订单（200）、跨租户读取（403）、Bob 读取自己租户的订单（200）、缺少凭据（401）、调用方填写的身份头被覆盖（200），以及鉴权服务离线（503）。每次请求都检查上游收到的次数，获准时还核对上游实际读到的身份。结果不符时命令以非零状态退出。[工具链安装与完整联调](.github/workflows/verify.yml)
+
+本次在 Envoy 1.40.2 上实测，三次放行均到达上游，三次拒绝或故障到达上游的次数均为零。[六次请求的实测结果](verification/tenant-demo-results.json)
+
 ## 接入服务
 
 Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.33` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.33 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.33` 的依赖。安装已发布版本的命令如下。

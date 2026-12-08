@@ -37,8 +37,11 @@ jobs:
           curl -fsSL --retry 3 https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.40.2-linux-x86_64 -o "$RUNNER_TEMP/envoy"
           echo "1d64506e25c1844f146162ddb2ece7010fa4e784faddb40a079021491f1f03cc  $RUNNER_TEMP/envoy" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/envoy"
+          /usr/bin/python3 verification/run.py --envoy "$RUNNER_TEMP/envoy" --demo --output "$RUNNER_TEMP/tenant-demo.json"
           /usr/bin/python3 verification/run.py --envoy "$RUNNER_TEMP/envoy" --samples 500 --output "$RUNNER_TEMP/envoy-report.json"
       - uses: actions/upload-artifact@v4
         with:
           name: envoy-verification
-          path: ${{ runner.temp }}/envoy-report.json
+          path: |
+            ${{ runner.temp }}/tenant-demo.json
+            ${{ runner.temp }}/envoy-report.json

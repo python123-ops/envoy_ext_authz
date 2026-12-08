@@ -1962,6 +1962,26 @@ def build_environment(envoy):
     }
 
 
+def verify_demo(args, tmp, upstream):
+    """Run the tenant policy through Envoy and observe what reaches the upstream."""
+    with running([str(args.server), "tenant"], tmp / "tenant.log", 19001) as authz:
+        with running(envoy_command(args) + [str(CONFIG)], tmp / "gateway.log", 19000):
+            other = "/tenants/other/orders/1"
+            cases = [
+                verify_request(upstream, "Alice reads Acme order", 200, user="alice"),
+                verify_request(upstream, "Alice cannot read other tenant", 403, path=other),
+                verify_request(upstream, "Bob reads own tenant", 200, path=other,
+                               headers={"Authorization": "Bearer bob-demo"}, user="bob"),
+                verify_request(upstream, "missing credential", 401, headers={}),
+                verify_request(upstream, "verified identity replaces caller header", 200,
+                               headers={**HEADERS, "x-authenticated-user": "bob"}, user="alice"),
+            ]
+            authz.terminate()
+            authz.wait(timeout=5)
+            cases.append(verify_request(upstream, "authorization service offline", 503))
+    return cases
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--envoy", default="envoy")
@@ -1973,7 +1993,11 @@ def main():
     parser.add_argument("--capacity-rounds", type=int, default=0,
                         help="run only multi-replica saturation and recovery checks this many times")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--demo", action="store_true",
+                        help="exercise tenant isolation, identity forwarding and outage handling only")
     args = parser.parse_args()
+    if args.demo and (args.samples or args.capacity_rounds or args.benchmark_rounds):
+        parser.error("--demo runs separately from capacity checks and benchmarks")
     if args.samples < 0 or args.concurrency < 1:
         parser.error("samples must be nonnegative and concurrency positive")
     if args.capacity_rounds < 0 or (args.capacity_rounds and (args.samples or args.benchmark_rounds)):
@@ -1983,7 +2007,9 @@ def main():
     args.server = args.server.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="ext-authz-") as tmp:
         with business_upstream(19002, Upstream) as upstream:
-            if args.capacity_rounds:
+            if args.demo:
+                cases, measurements = verify_demo(args, Path(tmp), upstream), {}
+            elif args.capacity_rounds:
                 cases, measurements = [], {}
                 for n in range(1, args.capacity_rounds + 1):
                     directory = Path(tmp) / str(n)
@@ -2005,6 +2031,8 @@ def main():
         "reproduce": f"moon build --target native --release examples/server && python3 verification/run.py --samples {args.samples} --concurrency {args.concurrency}",
         "cases": cases, "benchmark": measurements,
     }
+    if args.demo:
+        report["reproduce"] = "moon build --target native --release examples/server && python3 verification/run.py --demo"
     if args.benchmark_rounds:
         report["reproduce"] += f" --benchmark-rounds {args.benchmark_rounds}"
     if args.capacity_rounds:
