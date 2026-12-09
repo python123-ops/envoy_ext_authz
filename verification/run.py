@@ -482,17 +482,34 @@ def verify_shared_capacity(args, tmp, upstream, envoy):
             before = upstream.requests
             held = []
             drain_log = tmp / "capacity-0.log"
+            def wait_drain_reply(reply):
+                deadline = time.monotonic() + 2
+                while reply not in drain_log.read_bytes().splitlines():
+                    if time.monotonic() >= deadline:
+                        raise AssertionError(f"missing retirement reply {reply!r}")
+                    time.sleep(0.01)
+
             try:
                 for listener in (0, 1):
                     held.append(pool.submit(request, listener))
                     if not directory.alice_waiting.acquire(timeout=2):
                         raise AssertionError("policy did not start before retirement")
-                replicas[0].stdin.write(b"retire\n")
+                replicas[0].stdin.write(b"retire 25\n")
                 replicas[0].stdin.flush()
+                wait_drain_reply(b"policy-drain-timeout")
+                if any(f.done() for f in held) or upstream.requests != before:
+                    raise AssertionError("retirement timeout disturbed pending requests")
+                cases.append({"case": "bounded retirement times out with both checks still pending",
+                              "timeout_ms": 25, "upstream_requests": 0})
+                with drain_log.open("rb") as replies:
+                    replies.seek(0, os.SEEK_END)
+                    send_reload_update(replicas[0], replies, b"ready\nlimit 4\n", b"applied 4")
                 wait_for_health(admin_port, 2)
                 denied(0, "retired primary listener refuses new work during drain")
                 denied(1, "retired secondary listener refuses new work during drain")
-                verify_capacity(0, 2, 3, 3, "retirement preserves both admitted checks")
+                verify_capacity(0, 2, 3, 3, "late resize and ready commands preserve retirement", limit=4)
+                replicas[0].stdin.write(b"retire\n")
+                replicas[0].stdin.flush()
                 if b"policy-drained" in drain_log.read_bytes().splitlines():
                     raise AssertionError("retirement acknowledged while policies were running")
                 if request(4, "bob") != 200 or upstream.requests != before + 1:
@@ -503,11 +520,7 @@ def verify_shared_capacity(args, tmp, upstream, envoy):
                 directory.release_alice.set()
             if [f.result() for f in held] != [200, 200] or upstream.requests != before + 3:
                 raise AssertionError("admitted requests did not reach upstream across retirement")
-            deadline = time.monotonic() + 2
-            while b"policy-drained" not in drain_log.read_bytes().splitlines():
-                if time.monotonic() >= deadline:
-                    raise AssertionError("missing policy drain acknowledgement")
-                time.sleep(0.01)
+            wait_drain_reply(b"policy-drained")
             cases.append({"case": "both admitted checks finish and supervisor observes idle budget",
                           "http": 200, "upstream_requests": 2, "ack": "policy-drained"})
         replicas[0].terminate()
@@ -526,6 +539,12 @@ def verify_shared_capacity(args, tmp, upstream, envoy):
             tmp / "capacity-restart.log", 19110, stdin=subprocess.PIPE))
         verify_capacity(0, 0, 0, 0, "replacement budget starts with empty metrics")
         verify_pool(2, "replacement replica rejoins the gateway pool")
+        with (tmp / "capacity-restart.log").open("rb") as replies:
+            send_reload_update(replacement, replies, b"retire -1\n", b"rejected")
+        verify_pool(0, "invalid retirement deadline temporarily withdraws the replica")
+        replacement.stdin.write(b"ready\n")
+        replacement.stdin.flush()
+        verify_pool(2, "readiness recovers after a rejected retirement command")
         replacement.stdin.close()
         verify_pool(0, "closed supervisor pipe withdraws both replacement listeners")
         if replacement.poll() is not None:

@@ -1,4 +1,27 @@
 ///|
+async test "bounded retirement can poll, time out, and observe completion on retry" {
+  let budget = PolicyCapacity::new(1)
+  let readiness = Readiness::new()
+  assert_true(budget.try_acquire())
+  assert_false(readiness.retire_and_wait(budget, timeout_ms=-1))
+  assert_false(readiness.retire_and_wait(budget, timeout_ms=0))
+  assert_false(readiness.retire_and_wait(budget, timeout_ms=5))
+  assert_eq(budget.snapshot().in_flight, 1)
+  @async.with_task_group(group => {
+    let entered = @async.Semaphore(1, initial_value=0)
+    let pending = group.spawn(() => {
+      entered.release()
+      readiness.retire_and_wait(budget, timeout_ms=5000)
+    })
+    entered.acquire()
+    assert_true(pending.try_wait() is None)
+    budget.release()
+    assert_true(pending.wait())
+  })
+  assert_true(readiness.retire_and_wait(budget, timeout_ms=0))
+}
+
+///|
 async test "all idle waiters recheck occupancy and finish after the last release" {
   let budget = PolicyCapacity::new(2)
   budget.wait_idle()

@@ -1,4 +1,24 @@
 ///|
+async test "supervisor rejects malformed retirement deadlines and acknowledges an idle poll" {
+  let input = @io.MemoryReader() <| writer => {
+    writer.write(
+      b"retire -1\nretire 01\nretire 2147483648\nretire 0\r\nretire\n",
+    )
+  }
+  defer input.close()
+  let replies : Array[String] = []
+  supervise_capacity(
+    input,
+    @transport.Readiness::new(),
+    @transport.PolicyCapacity::new(0),
+    msg => replies.push(msg),
+  )
+  assert_eq(replies, [
+    "rejected", "rejected", "rejected", "policy-drained", "policy-drained",
+  ])
+}
+
+///|
 test "capacity updates require canonical nonnegative Int32 and preserve the last valid limit" {
   let budget = @transport.PolicyCapacity::new(3)
   for

@@ -36,6 +36,26 @@ pub fn Readiness::retire(self : Readiness) -> Unit {
 }
 
 ///|
+/// Withdraw this readiness handle permanently and wait for the supplied shared
+/// policy budget. Use the same readiness and budget on all participating
+/// listeners. A nonpositive timeout checks occupancy immediately. False means
+/// the wait expired with work outstanding. Admitted policies continue running.
+pub async fn Readiness::retire_and_wait(
+  self : Readiness,
+  budget : PolicyCapacity,
+  timeout_ms~ : Int32,
+) -> Bool {
+  self.retire()
+  if budget.snapshot().in_flight == 0 {
+    return true
+  }
+  if timeout_ms <= 0 {
+    return false
+  }
+  @async.with_timeout_opt(timeout_ms, () => budget.wait_idle()) is Some(_)
+}
+
+///|
 /// Register Authorization.Check and grpc.health.v1.Health (Check and Watch).
 pub fn Readiness::new_server(
   self : Readiness,
