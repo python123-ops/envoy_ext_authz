@@ -1,4 +1,29 @@
 ///|
+test "metrics reflect a pause while a check retains its reservation" {
+  let budget = PolicyCapacity::new(1)
+  assert_true(budget.try_acquire())
+  budget.set_limit(0)
+  assert_false(budget.try_acquire())
+  let text = budget.prometheus_text()
+  for
+    sample in [
+      "envoy_ext_authz_capacity_limit 0", "envoy_ext_authz_capacity_in_flight 1",
+      "envoy_ext_authz_capacity_in_flight_peak 1", "envoy_ext_authz_capacity_rejected_total 1",
+    ] {
+    assert_true(text.contains("\n" + sample + "\n"))
+  }
+  budget.release()
+  budget.set_limit(1)
+  assert_true(
+    budget
+    .prometheus_text()
+    .contains("\nenvoy_ext_authz_capacity_in_flight 0\n"),
+  )
+  assert_true(budget.try_acquire())
+  budget.release()
+}
+
+///|
 test "shared capacity rejects invalid limits without changing active reservations" {
   let invalid = Ok(PolicyCapacity::new(-1)) catch { e => Err(e) }
   assert_true(invalid is Err(InvalidMaxInFlight))

@@ -366,7 +366,7 @@ def verify_shared_capacity(args, tmp, upstream, envoy):
         directory = stack.enter_context(permission_directory(hold_timeout=8))
         replicas = []
         for i in (0, 2):
-            ports = [str(19110 + i), str(19111 + i)]
+            ports = [str(19110 + i), str(19111 + i), str(19120 + i // 2)]
             replicas.append(stack.enter_context(running([str(args.server), "shared-capacity", *ports],
                                                         tmp / f"capacity-{i}.log", int(ports[0]))))
         admin_file = tmp / "capacity-admin.addr"
@@ -387,7 +387,25 @@ def verify_shared_capacity(args, tmp, upstream, envoy):
             cases.append({"case": label, "healthy_endpoints": healthy, "requests": 12,
                           "http": status, "upstream_requests": arrived})
 
+        def verify_capacity(replica, active, peak, rejected, label):
+            response, body = fetch_metrics("/metrics", port=19120 + replica)
+            prefix = "envoy_ext_authz_capacity_"
+            expected = {"limit": 3, "in_flight": active, "in_flight_peak": peak,
+                        "rejected_total": rejected}
+            lines = body.decode().splitlines()
+            samples = [line for line in lines if line and not line.startswith("#")]
+            if response.status != 200 or sorted(samples) != sorted(
+                    f"{prefix}{name} {value}" for name, value in expected.items()):
+                raise AssertionError(f"{label}: unexpected capacity metrics {samples}")
+            for name in expected:
+                kind = "counter" if name == "rejected_total" else "gauge"
+                if f"# TYPE {prefix}{name} {kind}" not in lines:
+                    raise AssertionError(f"{label}: missing metric type for {name}")
+            cases.append({"case": label, **expected})
+
         verify_pool(4, "both replica pairs enter the gateway pool")
+        if request(2) != 200:
+            raise AssertionError("replica B did not accept its initial check")
         def denied(index, label):
             arrived, lookups = upstream.requests, len(directory.lookups)
             status = request(index, "bob")
@@ -408,7 +426,10 @@ def verify_shared_capacity(args, tmp, upstream, envoy):
                         denied(0, "listener rejects a third check with replica capacity available")
                     if len(pending) == 3:
                         denied(1, "replica A rejects at its shared limit")
+                        verify_capacity(0, 3, 3, 1, "saturated replica A counts only shared rejections")
+                        verify_capacity(1, 0, 1, 0, "idle replica B keeps an independent budget")
                 denied(3, "replica B independently enforces its shared limit")
+                verify_capacity(1, 3, 3, 1, "saturated replica B reports three reservations")
                 if any(task.done() for task in pending) or upstream.requests != before:
                     raise AssertionError("expected all six admitted requests to remain in flight")
             finally:
@@ -416,6 +437,8 @@ def verify_shared_capacity(args, tmp, upstream, envoy):
             if [f.result() for f in pending] != [200] * 6 or upstream.requests - before != 6:
                 raise AssertionError("six reserved checks did not finish")
             cases.append({"case": "two replica budgets admit six blocked checks", "upstream_requests": 6})
+            verify_capacity(0, 0, 3, 1, "replica A keeps its peak after releasing all slots")
+            verify_capacity(1, 0, 3, 1, "replica B keeps its peak after releasing all slots")
 
             def cycle(index):
                 for n in range(48):
@@ -437,8 +460,9 @@ def verify_shared_capacity(args, tmp, upstream, envoy):
         replicas[1].terminate()
         replicas[1].wait(timeout=5)
         verify_pool(0, "gateway fails closed after both replicas exit")
-        stack.enter_context(running([str(args.server), "shared-capacity", "19110", "19111"],
+        stack.enter_context(running([str(args.server), "shared-capacity", "19110", "19111", "19120"],
                                     tmp / "capacity-restart.log", 19110))
+        verify_capacity(0, 0, 0, 0, "replacement budget starts with empty metrics")
         verify_pool(2, "replacement replica rejoins the gateway pool")
     return cases
 
@@ -1423,8 +1447,8 @@ def verify_checkpoint(args, tmp, upstream, envoy):
     return cases
 
 
-def fetch_metrics(path, method="GET"):
-    conn = http.client.HTTPConnection("127.0.0.1", 19006, timeout=3)
+def fetch_metrics(path, method="GET", port=19006):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
     try:
         conn.request(method, path)
         response = conn.getresponse()

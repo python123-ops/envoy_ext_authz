@@ -58,10 +58,21 @@ async fn main {
     @transport.new_server(service).serve(host="127.0.0.1", port=19001, tls~)
     return
   }
-  if args is [_, "shared-capacity", first, second] {
+  if args is [_, "shared-capacity", first, second, ..] {
     let a = parse_readiness_port(first)
     let b = parse_readiness_port(second)
     guard a != b else { fail("Listener ports must be distinct") }
+    let metrics_port = match args {
+      [_, _, _, _] => None
+      [_, _, _, _, text] => {
+        let port = parse_readiness_port(text)
+        guard port != a && port != b else {
+          fail("Metrics port must be distinct")
+        }
+        Some(port)
+      }
+      _ => fail("Usage: server shared-capacity <port> <port> [metrics-port]")
+    }
     let capacity = @transport.PolicyCapacity::new(3)
     let policy = @authz.AsyncService::new(
       directory_policy,
@@ -83,10 +94,16 @@ async fn main {
       shared_capacity=capacity,
     )
     readiness.set_ready(true)
-    @async.any([
+    let listeners : Array[async () -> Unit] = [
       () => primary.serve(port=a),
       () => secondary.server.serve(port=b),
-    ])
+    ]
+    if metrics_port is Some(port) {
+      listeners.push(() => {
+        serve_metrics(() => capacity.prometheus_text(), port~)
+      })
+    }
+    @async.any(listeners)
     return
   }
   if args is [_, "async"] || args is [_, "async", "--metrics"] {
@@ -99,7 +116,7 @@ async fn main {
       let metrics = @authz.CheckMetrics::new()
       @async.any([
         () => serve_directory(service.with_metrics(metrics)),
-        () => serve_metrics(metrics),
+        () => serve_metrics(() => metrics.prometheus_text()),
       ])
     } else {
       serve_directory(service)
@@ -137,7 +154,7 @@ async fn main {
       .with_metrics(metrics)
     @async.any([
       () => @transport.serve(service, host="127.0.0.1", port=19001),
-      () => serve_metrics(metrics),
+      () => serve_metrics(() => metrics.prometheus_text()),
     ])
     return
   }
@@ -321,7 +338,7 @@ async fn main {
       ).without_upstream_authorization()
     _ =>
       fail(
-        "Usage: server simple | trace | bearer | bearer-no-store | problems | session | credentials | api-key | paired-credentials | tenant | async | shared-capacity <port> <port> | route | principal | jwt | scopes | scope-array | roles | recent-auth | recent-mfa | order-access | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
+        "Usage: server simple | trace | bearer | bearer-no-store | problems | session | credentials | api-key | paired-credentials | tenant | async | shared-capacity <port> <port> [metrics-port] | route | principal | jwt | scopes | scope-array | roles | recent-auth | recent-mfa | order-access | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
       )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)

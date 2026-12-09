@@ -48,6 +48,27 @@ pub fn PolicyCapacity::snapshot(
 }
 
 ///|
+/// Render one shared budget as four fixed Prometheus series.
+pub fn PolicyCapacity::prometheus_text(self : PolicyCapacity) -> String {
+  let s = self.snapshot()
+  (
+    $|# HELP envoy_ext_authz_capacity_limit Current admission limit of this shared budget.
+    $|# TYPE envoy_ext_authz_capacity_limit gauge
+    $|envoy_ext_authz_capacity_limit \{s.limit}
+    $|# HELP envoy_ext_authz_capacity_in_flight Checks holding a slot in this budget.
+    $|# TYPE envoy_ext_authz_capacity_in_flight gauge
+    $|envoy_ext_authz_capacity_in_flight \{s.in_flight}
+    $|# HELP envoy_ext_authz_capacity_in_flight_peak Maximum simultaneous reservations since this budget was created.
+    $|# TYPE envoy_ext_authz_capacity_in_flight_peak gauge
+    $|envoy_ext_authz_capacity_in_flight_peak \{s.peak_in_flight}
+    $|# HELP envoy_ext_authz_capacity_rejected_total Checks refused by this shared budget.
+    $|# TYPE envoy_ext_authz_capacity_rejected_total counter
+    $|envoy_ext_authz_capacity_rejected_total \{s.rejected}
+    $|
+  )
+}
+
+///|
 fn PolicyCapacity::try_acquire(self : PolicyCapacity) -> Bool {
   if self.in_flight >= self.limit {
     self.rejected += 1UL

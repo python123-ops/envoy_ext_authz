@@ -1,6 +1,6 @@
 ///|
-async fn serve_metrics(metrics : @authz.CheckMetrics) -> Unit {
-  let server = @http.Server(@socket.Addr::parse("127.0.0.1:19006"))
+async fn serve_metrics(render : () -> String, port~ : Int32 = 19006) -> Unit {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:\{port}"))
   defer server.close()
   server.run_forever(allow_failure=true, max_connections=16) <| ((req, _, conn) => {
     if req.path != "/metrics" {
@@ -14,7 +14,7 @@ async fn serve_metrics(metrics : @authz.CheckMetrics) -> Unit {
         "Content-Type": "text/plain; version=0.0.4; charset=utf-8",
         "Cache-Control": "no-store",
       })
-      conn.write_string(metrics.prometheus_text())
+      conn.write_string(render())
     }
   })
 }

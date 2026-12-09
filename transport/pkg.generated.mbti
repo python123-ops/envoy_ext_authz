@@ -77,6 +77,7 @@ pub struct PolicyCapacity {
   // private fields
 }
 pub fn PolicyCapacity::new(Int32) -> Self raise AsyncServerConfigError
+pub fn PolicyCapacity::prometheus_text(Self) -> String
 pub fn PolicyCapacity::set_limit(Self, Int32) -> Unit raise AsyncServerConfigError
 pub fn PolicyCapacity::snapshot(Self) -> PolicyCapacitySnapshot
 
