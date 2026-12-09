@@ -389,10 +389,10 @@ def verify_shared_capacity(args, tmp, upstream, envoy):
             cases.append({"case": label, "healthy_endpoints": healthy, "requests": 12,
                           "http": status, "upstream_requests": arrived})
 
-        def verify_capacity(replica, active, peak, rejected, label):
+        def verify_capacity(replica, active, peak, rejected, label, limit=3):
             response, body = fetch_metrics("/metrics", port=19120 + replica)
             prefix = "envoy_ext_authz_capacity_"
-            expected = {"limit": 3, "in_flight": active, "in_flight_peak": peak,
+            expected = {"limit": limit, "in_flight": active, "in_flight_peak": peak,
                         "rejected_total": rejected}
             lines = body.decode().splitlines()
             samples = [line for line in lines if line and not line.startswith("#")]
@@ -451,6 +451,33 @@ def verify_shared_capacity(args, tmp, upstream, envoy):
             if upstream.requests - before != 192:
                 raise AssertionError("incorrect post-saturation upstream count")
             cases.append({"case": "four listeners reuse released slots for both tenants", "upstream_requests": 192})
+            with (tmp / "capacity-0.log").open("rb") as replies:
+                directory.release_alice.clear()
+                before = upstream.requests
+                try:
+                    active = [pool.submit(request, index) for index in (0, 1)]
+                    for _ in active:
+                        if not directory.alice_waiting.acquire(timeout=2):
+                            raise AssertionError("policy did not start before resize")
+                    send_reload_update(replicas[0], replies, b"limit 1\n", b"applied 1")
+                    denied(0, "shrinking below occupancy blocks new checks")
+                    verify_capacity(0, 2, 3, 2, "both existing reservations survive shrink", limit=1)
+                finally:
+                    directory.release_alice.set()
+                if [f.result() for f in active] != [200, 200] or upstream.requests != before + 2:
+                    raise AssertionError("shrink interrupted admitted checks")
+                cases.append({"case": "both admitted requests reach upstream after shrink",
+                              "http": 200, "upstream_requests": 2})
+                send_reload_update(replicas[0], replies, b"limit 0\r\n", b"applied 0")
+                send_reload_update(replicas[0], replies, b"limit 2147483648\n", b"rejected")
+                denied(1, "invalid update leaves zero limit in force")
+                verify_capacity(0, 0, 3, 3, "paused budget retains previous peak", limit=0)
+                if request(2) != 200:
+                    raise AssertionError("pausing replica A affected its peer")
+                send_reload_update(replicas[0], replies, b"limit 3\n", b"applied 3")
+                if request(0) != 200 or request(1) != 200:
+                    raise AssertionError("resized listeners did not resume")
+                verify_capacity(0, 0, 3, 3, "restored budget serves both listeners")
             directory.release_alice.clear()
             before = upstream.requests
             held = []
@@ -465,7 +492,7 @@ def verify_shared_capacity(args, tmp, upstream, envoy):
                 wait_for_health(admin_port, 2)
                 denied(0, "retired primary listener refuses new work during drain")
                 denied(1, "retired secondary listener refuses new work during drain")
-                verify_capacity(0, 2, 3, 1, "retirement preserves both admitted checks")
+                verify_capacity(0, 2, 3, 3, "retirement preserves both admitted checks")
                 if b"policy-drained" in drain_log.read_bytes().splitlines():
                     raise AssertionError("retirement acknowledged while policies were running")
                 if request(4, "bob") != 200 or upstream.requests != before + 1:

@@ -107,11 +107,8 @@ async fn main {
     @async.with_task_group(group => {
       if mode == "supervised-capacity" {
         group.spawn_bg(no_wait=true, () => {
-          defer readiness.retire()
-          read_commands(@stdio.stdin, ready => readiness.set_ready(ready), () => {
-            readiness.retire()
-            capacity.wait_idle()
-            @stdio.stdout.write(b"policy-drained\n")
+          supervise_capacity(@stdio.stdin, readiness, capacity, message => {
+            @stdio.stdout.write(message + "\n")
           })
         })
       }
