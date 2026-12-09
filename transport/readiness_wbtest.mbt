@@ -2,6 +2,26 @@
 let ready_probe_path = "/grpc.health.v1.Health/Check"
 
 ///|
+test "state distinguishes temporary withdrawal from retirement and stays local to its handle" {
+  let a = Readiness::new()
+  let b = Readiness::new()
+  assert_eq(a.state(), NotReady)
+  a.set_ready(true)
+  assert_eq(a.state(), Ready)
+  a.set_ready(false)
+  assert_eq(a.state(), NotReady)
+  a.set_ready(true)
+  a.retire()
+  a.set_ready(false)
+  a.set_ready(true)
+  a.retire()
+  assert_eq(a.state(), Retired)
+  assert_eq(b.state(), NotReady)
+  b.set_ready(true)
+  assert_eq(b.state(), Ready)
+}
+
+///|
 // grpc.health.v1.HealthCheckRequest.service, encoded as protobuf field 1.
 let auth_service_probe = b"\x0a\x23envoy.service.auth.v3.Authorization"
 

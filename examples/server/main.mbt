@@ -101,7 +101,10 @@ async fn main {
     ]
     if metrics_port is Some(port) {
       listeners.push(() => {
-        serve_metrics(() => capacity.prometheus_text(), port~)
+        serve_metrics(
+          () => capacity.prometheus_text() + readiness.prometheus_text(),
+          port~,
+        )
       })
     }
     @async.with_task_group(group => {

@@ -107,9 +107,18 @@ pub struct Readiness {
 pub fn Readiness::new() -> Self
 pub fn Readiness::new_async_server(Self, @envoy_ext_authz.AsyncService, policy_timeout_ms? : Int32, max_in_flight? : Int32, shared_capacity? : PolicyCapacity) -> @net.GrpcServer raise AsyncServerConfigError
 pub fn Readiness::new_server(Self, @envoy_ext_authz.Service) -> @net.GrpcServer
+pub fn Readiness::prometheus_text(Self) -> String
 pub fn Readiness::retire(Self) -> Unit
 pub async fn Readiness::retire_and_wait(Self, PolicyCapacity, timeout_ms~ : Int32) -> Bool
 pub fn Readiness::set_ready(Self, Bool) -> Unit
+pub fn Readiness::state(Self) -> ReadinessState
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ReadinessState {
+  NotReady
+  Ready
+  Retired
+}
 
 pub struct ReloadableServer[T] {
   server : @net.GrpcServer

@@ -35,8 +35,7 @@ fn admit_check(
   ctx : @stream.RpcContext,
   count : Int32,
 ) -> Bool {
-  if readiness is Some(state) &&
-    !(state.health.check(authorization_service_name) is Serving) {
+  if readiness is Some(state) && !(state.state() is Ready) {
     ctx.fail(
       @wire.Status::Unavailable.code(),
       "authorization service not ready",

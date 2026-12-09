@@ -7,6 +7,45 @@ pub struct Readiness {
 }
 
 ///|
+/// Temporarily unready listeners can resume. Retired listeners cannot.
+#derive(Eq, Debug)
+pub(all) enum ReadinessState {
+  NotReady
+  Ready
+  Retired
+}
+
+///|
+/// Inspect the current admission state independently of policy capacity.
+pub fn Readiness::state(self : Readiness) -> ReadinessState {
+  if self.retired {
+    Retired
+  } else if self.health.check(authorization_service_name) is Serving {
+    Ready
+  } else {
+    NotReady
+  }
+}
+
+///|
+/// Render all three fixed readiness series. Only the current state has value 1.
+pub fn Readiness::prometheus_text(self : Readiness) -> String {
+  let (not_ready, ready, retired) = match self.state() {
+    NotReady => (1, 0, 0)
+    Ready => (0, 1, 0)
+    Retired => (0, 0, 1)
+  }
+  (
+    $|# HELP envoy_ext_authz_readiness_state Current admission state of the authorization listeners sharing this handle.
+    $|# TYPE envoy_ext_authz_readiness_state gauge
+    $|envoy_ext_authz_readiness_state{state="not_ready"} \{not_ready}
+    $|envoy_ext_authz_readiness_state{state="ready"} \{ready}
+    $|envoy_ext_authz_readiness_state{state="retired"} \{retired}
+    $|
+  )
+}
+
+///|
 /// Start with both the overall server and the authorization service NOT_SERVING.
 pub fn Readiness::new() -> Readiness {
   let state = { health: @health.HealthService::new(), retired: false, }
