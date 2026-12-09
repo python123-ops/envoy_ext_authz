@@ -3,6 +3,7 @@ supported_targets = "native"
 import {
   "python123-ops/envoy_ext_authz" @authz,
   "moonbitlang/async",
+  "moonbitlang/async/cond_var",
   "moonbitlang/async/fs",
   "moonbitlang/async/os_error",
   "moonbitlang/core/bench",

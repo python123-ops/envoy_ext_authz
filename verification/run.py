@@ -367,8 +367,10 @@ def verify_shared_capacity(args, tmp, upstream, envoy):
         replicas = []
         for i in (0, 2):
             ports = [str(19110 + i), str(19111 + i), str(19120 + i // 2)]
-            replicas.append(stack.enter_context(running([str(args.server), "shared-capacity", *ports],
-                                                        tmp / f"capacity-{i}.log", int(ports[0]))))
+            mode = "supervised-capacity" if i == 0 else "shared-capacity"
+            replicas.append(stack.enter_context(running(
+                [str(args.server), mode, *ports], tmp / f"capacity-{i}.log", int(ports[0]),
+                stdin=subprocess.PIPE if i == 0 else None)))
         admin_file = tmp / "capacity-admin.addr"
         command = envoy + [str(path), "--admin-address-path", str(admin_file)]
         stack.enter_context(running(command, tmp / "capacity-envoy.log", 19100))
@@ -449,6 +451,38 @@ def verify_shared_capacity(args, tmp, upstream, envoy):
             if upstream.requests - before != 192:
                 raise AssertionError("incorrect post-saturation upstream count")
             cases.append({"case": "four listeners reuse released slots for both tenants", "upstream_requests": 192})
+            directory.release_alice.clear()
+            before = upstream.requests
+            held = []
+            drain_log = tmp / "capacity-0.log"
+            try:
+                for listener in (0, 1):
+                    held.append(pool.submit(request, listener))
+                    if not directory.alice_waiting.acquire(timeout=2):
+                        raise AssertionError("policy did not start before retirement")
+                replicas[0].stdin.write(b"retire\n")
+                replicas[0].stdin.flush()
+                wait_for_health(admin_port, 2)
+                denied(0, "retired primary listener refuses new work during drain")
+                denied(1, "retired secondary listener refuses new work during drain")
+                verify_capacity(0, 2, 3, 1, "retirement preserves both admitted checks")
+                if b"policy-drained" in drain_log.read_bytes().splitlines():
+                    raise AssertionError("retirement acknowledged while policies were running")
+                if request(4, "bob") != 200 or upstream.requests != before + 1:
+                    raise AssertionError("healthy peer did not serve traffic during retirement")
+                cases.append({"case": "healthy peer forwards traffic while replica drains",
+                              "http": 200, "upstream_requests": 1})
+            finally:
+                directory.release_alice.set()
+            if [f.result() for f in held] != [200, 200] or upstream.requests != before + 3:
+                raise AssertionError("admitted requests did not reach upstream across retirement")
+            deadline = time.monotonic() + 2
+            while b"policy-drained" not in drain_log.read_bytes().splitlines():
+                if time.monotonic() >= deadline:
+                    raise AssertionError("missing policy drain acknowledgement")
+                time.sleep(0.01)
+            cases.append({"case": "both admitted checks finish and supervisor observes idle budget",
+                          "http": 200, "upstream_requests": 2, "ack": "policy-drained"})
         replicas[0].terminate()
         replicas[0].wait(timeout=5)
         denied(0, "terminated replica fails closed")
@@ -460,10 +494,16 @@ def verify_shared_capacity(args, tmp, upstream, envoy):
         replicas[1].terminate()
         replicas[1].wait(timeout=5)
         verify_pool(0, "gateway fails closed after both replicas exit")
-        stack.enter_context(running([str(args.server), "shared-capacity", "19110", "19111", "19120"],
-                                    tmp / "capacity-restart.log", 19110))
+        replacement = stack.enter_context(running(
+            [str(args.server), "supervised-capacity", "19110", "19111", "19120"],
+            tmp / "capacity-restart.log", 19110, stdin=subprocess.PIPE))
         verify_capacity(0, 0, 0, 0, "replacement budget starts with empty metrics")
         verify_pool(2, "replacement replica rejoins the gateway pool")
+        replacement.stdin.close()
+        verify_pool(0, "closed supervisor pipe withdraws both replacement listeners")
+        if replacement.poll() is not None:
+            raise AssertionError("withdrawn replica exited before supervisor shutdown")
+        verify_capacity(0, 0, 1, 0, "metrics stay available after control pipe closes")
     return cases
 
 

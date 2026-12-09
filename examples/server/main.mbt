@@ -58,7 +58,8 @@ async fn main {
     @transport.new_server(service).serve(host="127.0.0.1", port=19001, tls~)
     return
   }
-  if args is [_, "shared-capacity", first, second, ..] {
+  if args is [_, mode, first, second, ..] &&
+    (mode == "shared-capacity" || mode == "supervised-capacity") {
     let a = parse_readiness_port(first)
     let b = parse_readiness_port(second)
     guard a != b else { fail("Listener ports must be distinct") }
@@ -71,7 +72,7 @@ async fn main {
         }
         Some(port)
       }
-      _ => fail("Usage: server shared-capacity <port> <port> [metrics-port]")
+      _ => fail("Usage: server " + mode + " <port> <port> [metrics-port]")
     }
     let capacity = @transport.PolicyCapacity::new(3)
     let policy = @authz.AsyncService::new(
@@ -103,7 +104,19 @@ async fn main {
         serve_metrics(() => capacity.prometheus_text(), port~)
       })
     }
-    @async.any(listeners)
+    @async.with_task_group(group => {
+      if mode == "supervised-capacity" {
+        group.spawn_bg(no_wait=true, () => {
+          defer readiness.retire()
+          read_commands(@stdio.stdin, ready => readiness.set_ready(ready), () => {
+            readiness.retire()
+            capacity.wait_idle()
+            @stdio.stdout.write(b"policy-drained\n")
+          })
+        })
+      }
+      @async.any(listeners)
+    })
     return
   }
   if args is [_, "async"] || args is [_, "async", "--metrics"] {
@@ -338,7 +351,7 @@ async fn main {
       ).without_upstream_authorization()
     _ =>
       fail(
-        "Usage: server simple | trace | bearer | bearer-no-store | problems | session | credentials | api-key | paired-credentials | tenant | async | shared-capacity <port> <port> [metrics-port] | route | principal | jwt | scopes | scope-array | roles | recent-auth | recent-mfa | order-access | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
+        "Usage: server simple | trace | bearer | bearer-no-store | problems | session | credentials | api-key | paired-credentials | tenant | async | shared-capacity <port> <port> [metrics-port] | supervised-capacity <port> <port> [metrics-port] | route | principal | jwt | scopes | scope-array | roles | recent-auth | recent-mfa | order-access | reload | reload-versioned | checkpoint-init <directory> | reload-checkpoint <directory> | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
       )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)

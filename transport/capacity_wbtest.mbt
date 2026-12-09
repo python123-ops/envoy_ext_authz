@@ -1,4 +1,44 @@
 ///|
+async test "all idle waiters recheck occupancy and finish after the last release" {
+  let budget = PolicyCapacity::new(2)
+  budget.wait_idle()
+  assert_true(budget.try_acquire() && budget.try_acquire())
+  @async.with_task_group(group => {
+    let entered = @async.Semaphore(2, initial_value=0)
+    let wait : async () -> Unit = () => {
+      entered.release()
+      budget.wait_idle()
+    }
+    let first = group.spawn(wait)
+    let second = group.spawn(wait)
+    entered.acquire()
+    entered.acquire()
+    budget.release()
+    @async.pause()
+    assert_true(first.try_wait() is None && second.try_wait() is None)
+    budget.release()
+    assert_true(budget.try_acquire())
+    @async.pause()
+    assert_true(first.try_wait() is None && second.try_wait() is None)
+    budget.release()
+    first.wait()
+    second.wait()
+  })
+}
+
+///|
+async test "timing out an idle waiter leaves the budget and subsequent waits usable" {
+  let budget = PolicyCapacity::new(1)
+  assert_true(budget.try_acquire())
+  assert_true(@async.with_timeout_opt(10, () => budget.wait_idle()) is None)
+  assert_eq(budget.snapshot().in_flight, 1)
+  budget.release()
+  budget.wait_idle()
+  assert_true(budget.try_acquire())
+  budget.release()
+}
+
+///|
 test "metrics reflect a pause while a check retains its reservation" {
   let budget = PolicyCapacity::new(1)
   assert_true(budget.try_acquire())

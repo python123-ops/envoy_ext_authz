@@ -1,6 +1,7 @@
 ///|
 /// Shared admission budget for asynchronous listeners on one event loop.
 pub struct PolicyCapacity {
+  priv idle : @cond_var.Cond
   priv mut limit : Int32
   priv mut in_flight : Int32
   priv mut peak : Int32
@@ -21,7 +22,17 @@ pub fn PolicyCapacity::new(
   limit : Int32,
 ) -> PolicyCapacity raise AsyncServerConfigError {
   guard limit >= 0 else { raise InvalidMaxInFlight }
-  { limit, in_flight: 0, peak: 0, rejected: 0UL, }
+  { idle: @cond_var.Cond(), limit, in_flight: 0, peak: 0, rejected: 0UL, }
+}
+
+///|
+/// Wait until no policy holds a reservation in this budget. For shutdown,
+/// withdraw admission on every listener sharing it before waiting.
+/// Response transmission may continue after a policy releases its reservation.
+pub async fn PolicyCapacity::wait_idle(self : PolicyCapacity) -> Unit noraise {
+  while self.in_flight > 0 {
+    self.idle.wait()
+  }
 }
 
 ///|
@@ -82,4 +93,7 @@ fn PolicyCapacity::try_acquire(self : PolicyCapacity) -> Bool {
 ///|
 fn PolicyCapacity::release(self : PolicyCapacity) -> Unit {
   self.in_flight -= 1
+  if self.in_flight == 0 {
+    self.idle.broadcast()
+  }
 }

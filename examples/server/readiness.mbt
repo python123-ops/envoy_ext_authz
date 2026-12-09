@@ -27,7 +27,7 @@ async fn serve_with_readiness(service : @authz.Service, port : Int32) -> Unit {
 async fn read_commands(
   input : &@io.Reader,
   set_ready : (Bool) -> Unit,
-  retire : () -> Unit,
+  retire : async () -> Unit,
 ) -> Unit {
   defer set_ready(false)
   let line : Array[Byte] = []

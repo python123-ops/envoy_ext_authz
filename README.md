@@ -17,7 +17,7 @@ python3 verification/run.py --demo --output _build/tenant-demo.json
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.34` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.34 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.34` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.35` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.35 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.35` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -331,6 +331,24 @@ fn budgeted_order_server(
 `PolicyCapacity::prometheus_text()` 导出四项指标。以 `envoy_ext_authz_capacity_` 为前缀，`limit` 是当前上限，`in_flight` 是已占用的名额，`in_flight_peak` 是该预算的历史峰值，`rejected_total` 只统计被共享预算拒绝的请求。监听器先达到自身上限时，拒绝数保持原值。每个副本使用独立的抓取目标，创建新预算时峰值与计数从零开始。
 
 在 Envoy 1.40.2 的双副本联调中，每个副本占满三个名额时各记录一次共享预算拒绝。请求完成后，占用量回到零，峰值保留为三；重启副本后，峰值和拒绝数都归零。[rc.34 联调结果](verification/capacity-metrics-results.json)
+
+### 滚动下线时等待策略完成
+
+同一副本的异步监听器可以共用一个 `Readiness` 和一个 `PolicyCapacity`。下线时先调用 `readiness.retire()`，让这些监听器停止接收新检查，再调用 `budget.wait_idle()` 等待最后一个策略释放名额。预算已经空闲时立即返回。部署程序可以用 `@async.with_timeout_opt` 限制等待时间，等待超时后已接收的策略仍会继续执行。
+
+```moonbit
+pub async fn withdraw(
+  readiness : @transport.Readiness,
+  budget : @transport.PolicyCapacity,
+) -> Unit {
+  readiness.retire()
+  budget.wait_idle()
+}
+```
+
+运行 `moon run examples/server --target native -- supervised-capacity 19110 19111 19120`，在标准输入键入 `retire` 并回车。两个监听器共用的预算清空后，标准输出会写出 `policy-drained`。该信号表示策略执行完毕，gRPC 响应此时可能仍在传输。示例保留监听器和指标端点，部署程序可按自己的连接排空策略停止进程。标准输入提前关闭时，两个监听器也会永久退出接流。
+
+双副本联调让两个监听器各持有一个阻塞请求，再下线该副本。Envoy 将新流量转给健康副本，原先的两个请求在策略恢复后均以 HTTP 200 到达上游。使用 `python3 verification/run.py --capacity-rounds 3` 可在构建示例后重复验证。[rc.35 联调结果](verification/policy-drain-results.json)
 
 ## 让 Envoy 路由指定权限
 
