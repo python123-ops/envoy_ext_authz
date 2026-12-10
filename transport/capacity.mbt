@@ -6,6 +6,7 @@ pub struct PolicyCapacity {
   priv mut in_flight : Int32
   priv mut peak : Int32
   priv mut rejected : UInt64
+  priv mut listener_rejected : UInt64
 }
 
 ///|
@@ -14,6 +15,7 @@ pub struct PolicyCapacitySnapshot {
   in_flight : Int32
   peak_in_flight : Int32
   rejected : UInt64
+  listener_rejected : UInt64
 }
 
 ///|
@@ -22,7 +24,14 @@ pub fn PolicyCapacity::new(
   limit : Int32,
 ) -> PolicyCapacity raise AsyncServerConfigError {
   guard limit >= 0 else { raise InvalidMaxInFlight }
-  { idle: @cond_var.Cond(), limit, in_flight: 0, peak: 0, rejected: 0UL, }
+  {
+    idle: @cond_var.Cond(),
+    limit,
+    in_flight: 0,
+    peak: 0,
+    rejected: 0UL,
+    listener_rejected: 0UL,
+  }
 }
 
 ///|
@@ -47,6 +56,7 @@ pub fn PolicyCapacity::set_limit(
 
 ///|
 /// Rejections count checks refused by this budget after listener-local admission checks.
+/// Listener rejections count checks stopped by the local limit on any attached listener.
 pub fn PolicyCapacity::snapshot(
   self : PolicyCapacity,
 ) -> PolicyCapacitySnapshot {
@@ -55,11 +65,12 @@ pub fn PolicyCapacity::snapshot(
     in_flight: self.in_flight,
     peak_in_flight: self.peak,
     rejected: self.rejected,
+    listener_rejected: self.listener_rejected,
   }
 }
 
 ///|
-/// Render one shared budget as four fixed Prometheus series.
+/// Render capacity gauges and the two admission rejection counters.
 pub fn PolicyCapacity::prometheus_text(self : PolicyCapacity) -> String {
   let s = self.snapshot()
   (
@@ -75,12 +86,22 @@ pub fn PolicyCapacity::prometheus_text(self : PolicyCapacity) -> String {
     $|# HELP envoy_ext_authz_capacity_rejected_total Checks refused by this shared budget.
     $|# TYPE envoy_ext_authz_capacity_rejected_total counter
     $|envoy_ext_authz_capacity_rejected_total \{s.rejected}
+    $|# HELP envoy_ext_authz_capacity_listener_rejected_total Checks refused by a listener-local concurrency limit before shared admission.
+    $|# TYPE envoy_ext_authz_capacity_listener_rejected_total counter
+    $|envoy_ext_authz_capacity_listener_rejected_total \{s.listener_rejected}
     $|
   )
 }
 
 ///|
-fn PolicyCapacity::try_acquire(self : PolicyCapacity) -> Bool {
+fn PolicyCapacity::try_acquire(
+  self : PolicyCapacity,
+  listener_full~ : Bool = false,
+) -> Bool {
+  if listener_full {
+    self.listener_rejected += 1UL
+    return false
+  }
   if self.in_flight >= self.limit {
     self.rejected += 1UL
     return false

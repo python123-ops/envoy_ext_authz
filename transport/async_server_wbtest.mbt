@@ -166,6 +166,7 @@ async test "overload is shared across connections and the policy deadline frees 
       assert_true(cleaned)
       assert_eq(budget.snapshot().in_flight, 0)
       assert_eq(budget.snapshot().rejected, 0UL)
+      assert_eq(budget.snapshot().listener_rejected, 1UL)
       assert_eq(other.unary(check_path, request_prefix + b"f").grpc_status, 0)
       let completed = metrics.snapshot()
       assert_eq(completed.cancelled, 1UL)

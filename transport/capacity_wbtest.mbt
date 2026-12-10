@@ -1,4 +1,18 @@
 ///|
+test "a listener rejection takes precedence even when the shared budget is paused" {
+  let budget = PolicyCapacity::new(0)
+  assert_false(budget.try_acquire(listener_full=true))
+  assert_eq(budget.snapshot().listener_rejected, 1UL)
+  assert_eq(budget.snapshot().rejected, 0UL)
+  assert_false(budget.try_acquire())
+  assert_eq(budget.snapshot().rejected, 1UL)
+  budget.set_limit(1)
+  assert_true(budget.try_acquire())
+  budget.release()
+  assert_eq(budget.snapshot().listener_rejected, 1UL)
+}
+
+///|
 async test "bounded retirement can poll, time out, and observe completion on retry" {
   let budget = PolicyCapacity::new(1)
   let readiness = Readiness::new()

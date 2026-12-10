@@ -83,8 +83,12 @@ fn make_async_server(
       guard admit_check(readiness, ctx, requests.length()) else {
         return (out.finish)()
       }
-      guard in_flight < max_in_flight &&
-        !(shared_capacity is Some(budget) && !budget.try_acquire()) else {
+      let listener_full = in_flight >= max_in_flight
+      let admitted = match shared_capacity {
+        Some(budget) => budget.try_acquire(listener_full~)
+        None => !listener_full
+      }
+      guard admitted else {
         ctx.fail(
           @wire.Status::ResourceExhausted.code(),
           "authorization policy is busy",

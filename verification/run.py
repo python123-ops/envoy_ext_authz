@@ -389,11 +389,13 @@ def verify_shared_capacity(args, tmp, upstream, envoy):
             cases.append({"case": label, "healthy_endpoints": healthy, "requests": 12,
                           "http": status, "upstream_requests": arrived})
 
+        listener_rejections = [0, 0]
+
         def verify_capacity(replica, active, peak, rejected, label, limit=3, readiness="ready"):
             response, body = fetch_metrics("/metrics", port=19120 + replica)
             prefix = "envoy_ext_authz_capacity_"
             expected = {"limit": limit, "in_flight": active, "in_flight_peak": peak,
-                        "rejected_total": rejected}
+                        "rejected_total": rejected, "listener_rejected_total": listener_rejections[replica]}
             lines = body.decode().splitlines()
             samples = [line for line in lines if line and not line.startswith("#")]
             expected_samples = [f"{prefix}{name} {value}" for name, value in expected.items()]
@@ -404,7 +406,7 @@ def verify_shared_capacity(args, tmp, upstream, envoy):
                     or f"# TYPE {state_metric} gauge" not in lines):
                 raise AssertionError(f"{label}: unexpected replica metrics {samples}")
             for name in expected:
-                kind = "counter" if name == "rejected_total" else "gauge"
+                kind = "counter" if name.endswith("_total") else "gauge"
                 if f"# TYPE {prefix}{name} {kind}" not in lines:
                     raise AssertionError(f"{label}: missing metric type for {name}")
             cases.append({"case": label, **expected, "readiness": readiness})
@@ -430,9 +432,14 @@ def verify_shared_capacity(args, tmp, upstream, envoy):
                         raise AssertionError("admitted request did not reach the directory")
                     if len(pending) == 2:
                         denied(0, "listener rejects a third check with replica capacity available")
+                        listener_rejections[0] = 1
+                        verify_capacity(0, 2, 2, 0, "listener-only rejection leaves a shared slot available")
                     if len(pending) == 3:
                         denied(1, "replica A rejects at its shared limit")
-                        verify_capacity(0, 3, 3, 1, "saturated replica A counts only shared rejections")
+                        verify_capacity(0, 3, 3, 1, "shared-only rejection leaves listener counter unchanged")
+                        denied(0, "full listener rejects while shared capacity is also exhausted")
+                        listener_rejections[0] = 2
+                        verify_capacity(0, 3, 3, 1, "simultaneous limits count a single listener rejection")
                         verify_capacity(1, 0, 1, 0, "idle replica B keeps an independent budget")
                 denied(3, "replica B independently enforces its shared limit")
                 verify_capacity(1, 3, 3, 1, "saturated replica B reports three reservations")
@@ -545,6 +552,7 @@ def verify_shared_capacity(args, tmp, upstream, envoy):
         replacement = stack.enter_context(running(
             [str(args.server), "supervised-capacity", "19110", "19111", "19120"],
             tmp / "capacity-restart.log", 19110, stdin=subprocess.PIPE))
+        listener_rejections[0] = 0
         verify_capacity(0, 0, 0, 0, "replacement budget starts with empty metrics")
         verify_pool(2, "replacement replica rejoins the gateway pool")
         with (tmp / "capacity-restart.log").open("rb") as replies:

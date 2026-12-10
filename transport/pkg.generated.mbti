@@ -87,6 +87,7 @@ pub struct PolicyCapacitySnapshot {
   in_flight : Int32
   peak_in_flight : Int32
   rejected : UInt64
+  listener_rejected : UInt64
 }
 
 pub(all) struct PolicySnapshot {

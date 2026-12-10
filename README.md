@@ -17,7 +17,7 @@ python3 verification/run.py --demo --output _build/tenant-demo.json
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.38` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.38 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.38` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.39` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.39 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.39` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -328,7 +328,7 @@ fn budgeted_order_server(
 
 在两个监听端口后加上第三个端口，例如 `shared-capacity 19110 19111 19120`，即可通过 `curl -fsS http://127.0.0.1:19120/metrics` 查看该进程的共享预算。
 
-`PolicyCapacity::prometheus_text()` 导出四项指标。以 `envoy_ext_authz_capacity_` 为前缀，`limit` 是当前上限，`in_flight` 是已占用的名额，`in_flight_peak` 是该预算的历史峰值，`rejected_total` 只统计被共享预算拒绝的请求。监听器先达到自身上限时，拒绝数保持原值。每个副本使用独立的抓取目标，创建新预算时峰值与计数从零开始。
+`PolicyCapacity::prometheus_text()` 导出五项指标，前缀为 `envoy_ext_authz_capacity_`。`limit` 是当前上限，`in_flight` 是已占用的名额，`in_flight_peak` 是该预算的历史峰值。`listener_rejected_total` 汇总使用同一预算的监听器因自身并发上限拒绝的请求，`rejected_total` 统计通过监听器检查后被共享预算拒绝的请求。两处同时满载时，只有前者加一。按副本抓取这两个计数器即可区分两类容量瓶颈，创建新预算时两项计数都从零开始。[双副本限流实测记录](verification/listener-rejection-results.json)
 
 在 Envoy 1.40.2 的双副本联调中，每个副本占满三个名额时各记录一次共享预算拒绝。请求完成后，占用量回到零，峰值保留为三；重启副本后，峰值和拒绝数都归零。[rc.34 联调结果](verification/capacity-metrics-results.json)
 
