@@ -12,6 +12,13 @@ pub(all) suberror CheckpointStoreError {
 }
 
 ///|
+/// The installed revision was reused with different payload bytes.
+#derive(Debug)
+pub(all) suberror CheckpointRevisionConflict {
+  ConflictingRevision(UInt64)
+}
+
+///|
 /// An exclusive, process-restart checkpoint in a trusted local directory.
 pub struct CheckpointStore {
   priv snapshot_path : String
@@ -160,17 +167,20 @@ pub fn CheckpointStore::current(self : CheckpointStore) -> PolicySnapshot {
 
 ///|
 /// Publish a newer snapshot with a synced, same-directory atomic rename.
+/// With reject_conflicts enabled, equal revisions require byte-identical payloads.
 pub async fn CheckpointStore::save_if_newer(
   self : CheckpointStore,
   next : PolicySnapshot,
+  reject_conflicts~ : Bool = false,
 ) -> PolicyUpdate {
-  self.commit_if_newer(next, () => ())
+  self.commit_if_newer(next, reject_conflicts~, () => ())
 }
 
 ///|
 async fn CheckpointStore::commit_if_newer(
   self : CheckpointStore,
   next : PolicySnapshot,
+  reject_conflicts~ : Bool = false,
   on_commit : () -> Unit,
 ) -> PolicyUpdate {
   self.mutex.acquire()
@@ -182,6 +192,9 @@ async fn CheckpointStore::commit_if_newer(
   }
   guard !self.closed else { raise StoreClosed }
   if next.revision == self.snapshot.revision {
+    if reject_conflicts && next.payload != self.snapshot.payload {
+      raise ConflictingRevision(next.revision)
+    }
     return AlreadyCurrent
   }
   if next.revision < self.snapshot.revision {

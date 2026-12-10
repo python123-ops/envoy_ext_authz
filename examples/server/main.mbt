@@ -153,7 +153,20 @@ async fn main {
     return
   }
   if args is [_, "reload-checkpoint", directory, .. rest] {
-    serve_checkpoint_orders(directory, revision_port_arg(rest))
+    match rest {
+      [.. ports, "--strict-revisions"] =>
+        serve_checkpoint_orders(
+          directory,
+          revision_port_arg(ports),
+          reject_conflicts=true,
+        )
+      _ =>
+        serve_checkpoint_orders(
+          directory,
+          revision_port_arg(rest),
+          reject_conflicts=false,
+        )
+    }
     return
   }
   if args is [_, "metrics"] {
@@ -351,7 +364,7 @@ async fn main {
       ).without_upstream_authorization()
     _ =>
       fail(
-        "Usage: server simple | trace | bearer | bearer-no-store | problems | session | credentials | api-key | paired-credentials | tenant | async | shared-capacity <port> <port> [metrics-port] | supervised-capacity <port> <port> [metrics-port] | route | principal | jwt | scopes | scope-array | roles | recent-auth | recent-mfa | order-access | reload | reload-versioned [revision-port] | checkpoint-init <directory> | reload-checkpoint <directory> [revision-port] | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
+        "Usage: server simple | trace | bearer | bearer-no-store | problems | session | credentials | api-key | paired-credentials | tenant | async | shared-capacity <port> <port> [metrics-port] | supervised-capacity <port> <port> [metrics-port] | route | principal | jwt | scopes | scope-array | roles | recent-auth | recent-mfa | order-access | reload | reload-versioned [revision-port] | checkpoint-init <directory> | reload-checkpoint <directory> [revision-port] [--strict-revisions] | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
       )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)

@@ -190,6 +190,44 @@ async test "concurrent saves and close agree with the last committed disk revisi
 }
 
 ///|
+async test "strict concurrent writers at one revision agree on a single committed payload" {
+  with_checkpoint_directory(dir => {
+    let store = CheckpointStore::initialize(dir, {
+      revision: 0UL,
+      payload: b"initial",
+    })
+    defer store.close()
+    let write : async (Bytes) -> Bool = payload => {
+      let result = store.save_if_newer(
+        { revision: 1UL, payload, },
+        reject_conflicts=true,
+      ) catch {
+        ConflictingRevision(1UL) => return false
+        err => raise err
+      }
+      assert_true(result is Applied)
+      true
+    }
+    @async.with_task_group(group => {
+      let a = group.spawn(() => write(b"a"))
+      let b = group.spawn(() => write(b"b"))
+      let won = a.wait()
+      assert_true(won != b.wait())
+      let expected = if won { b"a" } else { b"b" }
+      assert_eq(store.current().payload, expected)
+      assert_eq(
+        read_committed_checkpoint(dir + "/policy.snapshot").payload,
+        expected,
+      )
+      assert_true(
+        store.save_if_newer(store.current(), reject_conflicts=true)
+        is AlreadyCurrent,
+      )
+    })
+  })
+}
+
+///|
 async test "queued cancellation skips publication and callbacks observe only a committed revision" {
   with_checkpoint_directory(dir => {
     let store = CheckpointStore::initialize(dir, {

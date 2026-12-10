@@ -37,6 +37,11 @@ pub(all) suberror AsyncServerConfigError {
 }
 
 #derive(@debug.Debug)
+pub(all) suberror CheckpointRevisionConflict {
+  ConflictingRevision(UInt64)
+}
+
+#derive(@debug.Debug)
 pub(all) suberror CheckpointStoreError {
   DirectoryRequired
   NotRegularFile
@@ -61,7 +66,7 @@ pub struct CheckpointServer[T] {
   server : @net.GrpcServer
   // private fields
 }
-pub async fn[T] CheckpointServer::apply(Self[T], PolicySnapshot) -> PolicyUpdate
+pub async fn[T] CheckpointServer::apply(Self[T], PolicySnapshot, reject_conflicts? : Bool) -> PolicyUpdate
 pub fn[T] CheckpointServer::current_revision(Self[T]) -> UInt64
 
 pub struct CheckpointStore {
@@ -71,7 +76,7 @@ pub async fn CheckpointStore::close(Self) -> Unit nocancel
 pub fn CheckpointStore::current(Self) -> PolicySnapshot
 pub async fn CheckpointStore::initialize(String, PolicySnapshot) -> Self
 pub async fn CheckpointStore::open(String) -> Self
-pub async fn CheckpointStore::save_if_newer(Self, PolicySnapshot) -> PolicyUpdate
+pub async fn CheckpointStore::save_if_newer(Self, PolicySnapshot, reject_conflicts? : Bool) -> PolicyUpdate
 
 pub struct PolicyCapacity {
   // private fields

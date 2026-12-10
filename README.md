@@ -17,7 +17,7 @@ python3 verification/run.py --demo --output _build/tenant-demo.json
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.41` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.41 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.41` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.42` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.42 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.42` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -564,6 +564,10 @@ fn install_order_snapshot(
 查询端口绑定在回环地址，每次 GET 从运行中的策略读取版本号，响应为十进制文本并带有 `Cache-Control: no-store`。核对目标版本时可去掉末尾换行并比较文本。判断版本先后时应按无符号 64 位整数比较。检查点模式在恢复策略后才开放查询。[版本查询联调结果](verification/policy-revision-results.json)
 
 ### 进程重启后恢复已生效的策略
+
+当多个发布者可能复用同一个版本号时，可在检查点模式下启用冲突检测，例如 `moon run examples/server --target native -- reload-checkpoint order-checkpoint 19006 --strict-revisions`。服务先校验候选策略。对校验通过且版本等于当前版本的更新，策略原文逐字节相同才返回 `current <版本>`，内容不同则返回 `conflict <版本>`。两次发布即使授权效果相同，只要原文字节不同也会报告冲突。冲突时继续使用已安装的策略，发布方可读取 `/revision` 核对版本，修正内容后使用更高版本号发布。
+
+业务代码可向 `CheckpointServer::apply` 或 `CheckpointStore::save_if_newer` 传入 `reject_conflicts=true`，捕获 `ConflictingRevision(revision)`。比较在检查点的写入锁内完成，重启后使用恢复的策略原文比较。默认模式继续按版本号识别重复发布。[冲突与恢复联调结果](verification/checkpoint-conflict-results.json)
 
 需要跨进程重启保留撤权结果时，可使用文件检查点。首次部署调用 `CheckpointStore::initialize(directory, initial)`，传入初始版本及策略原文，并在初始化结束后调用 `close()`。后续启动使用已有目录。SDK 会先校验快照的长度、格式和 SHA-256 摘要，再调用业务方的 `build` 编译策略。读取或编译失败时，服务在开放监听前报错。
 

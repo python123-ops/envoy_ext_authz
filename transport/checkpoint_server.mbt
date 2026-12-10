@@ -17,16 +17,19 @@ pub fn[T] CheckpointServer::current_revision(
 ///|
 /// Compile the snapshot, commit it to disk, then install it for new checks.
 /// A failed build or write leaves the previously installed service in place.
+/// For valid candidates, reject_conflicts detects reuse of the installed revision
+/// with different payload bytes, including after checkpoint recovery.
 pub async fn[T] CheckpointServer::apply(
   self : CheckpointServer[T],
   snapshot : PolicySnapshot,
+  reject_conflicts~ : Bool = false,
 ) -> PolicyUpdate {
   guard snapshot.payload.length() <= checkpoint_max_payload_bytes else {
     raise CheckpointStoreError::InvalidSnapshotSize
   }
   let next = (self.build)(snapshot.payload)
   // Switch the compiled service under the same writer lock as the file commit.
-  self.store.commit_if_newer(snapshot, () => {
+  self.store.commit_if_newer(snapshot, reject_conflicts~, () => {
     ignore(self.live.replace_if_newer(next, revision=snapshot.revision))
   })
 }

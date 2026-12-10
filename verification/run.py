@@ -1296,7 +1296,7 @@ def verify_recent_mfa(args, directory, upstream, envoy, key, valid):
 
 
 def is_reload_ack(line):
-    return line.partition(b" ")[0] in (b"applied", b"rejected", b"current", b"stale")
+    return line.partition(b" ")[0] in (b"applied", b"rejected", b"current", b"stale", b"conflict")
 
 
 def send_reload_update(process, output, data, expected):
@@ -1506,9 +1506,10 @@ def verify_checkpoint(args, tmp, upstream, envoy):
         return code
 
     @contextmanager
-    def instance(label, admin_port):
+    def instance(label, admin_port, *, strict=False):
         log = tmp / ("checkpoint-" + label + ".log")
-        with running(command, log, 19001, stdin=subprocess.PIPE) as service, log.open("rb") as output:
+        argv = command + ["--strict-revisions"] if strict else command
+        with running(argv, log, 19001, stdin=subprocess.PIPE) as service, log.open("rb") as output:
             wait_for_health(admin_port, 1)
 
             def update(line, expected):
@@ -1551,25 +1552,32 @@ def verify_checkpoint(args, tmp, upstream, envoy):
         code = expect_exit(initialize, success=False)
         if not saved or active.read_bytes() != saved:
             raise AssertionError("reinitialization changed the persisted policy")
-        with instance("after-revocation", admin_port) as (service, update):
+        with instance("after-revocation", admin_port, strict=True) as (service, update):
             cases.append({"case": "restored revocation revision before any update", "revision": read_revision("2")})
             check("revocation survives SIGKILL and refused reinitialization", 403,
                   previous_exit_signal="SIGKILL", reinit_exit=code)
             ack = update(b"1 acme=alice", b"stale 2")
             check("old grant cannot undo a restored revocation", 403, snapshot_ack=ack)
-            ack = update(b"2 acme=alice", b"current 2")
-            check("same revision cannot replace a restored revocation", 403, snapshot_ack=ack)
+            ack = update(b"2 empty", b"current 2")
+            check("byte-identical retry confirms the restored revocation", 403, snapshot_ack=ack)
+            ack = update(b"2 acme=alice", b"conflict 2")
+            check("strict conflict preserves the restored revocation", 403, snapshot_ack=ack,
+                  revision=read_revision("2"))
+            if active.read_bytes() != saved:
+                raise AssertionError("revision conflict changed the committed checkpoint")
             ack = update(b"3 acme=unknown", b"rejected 2")
             check("invalid candidate leaves restored revision unchanged", 403, snapshot_ack=ack)
             ack = update(b"3 acme=bob", b"applied 3")
             crash(service)
 
-        with instance("after-grant", admin_port) as (service, update):
+        with instance("after-grant", admin_port, strict=True) as (service, update):
             cases.append({"case": "restored grant revision before any update", "revision": read_revision("3")})
             check("acknowledged reader grant survives immediate SIGKILL", 200, "bob",
                   previous_exit_signal="SIGKILL", before_crash_ack=ack)
-            ack = update(b"3 acme=alice", b"current 3")
+            ack = update(b"3 acme=alice", b"conflict 3")
             check("restored grant keeps its subject and revision", 403, snapshot_ack=ack)
+            check("original reader retains access after revision conflict", 200, "bob",
+                  revision=read_revision("3"))
             service.stdin.close()
             if service.wait(timeout=5) != 0:
                 raise AssertionError("checkpoint service failed to stop on EOF")
