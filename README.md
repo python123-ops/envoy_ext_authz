@@ -17,7 +17,7 @@ python3 verification/run.py --demo --output _build/tenant-demo.json
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.39` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.39 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.39` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.40` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.40 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.40` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -343,6 +343,8 @@ fn budgeted_order_server(
 部署程序可通过 `readiness.state()` 区分三个状态：新建或临时撤出服务时为 `NotReady`，允许接收鉴权检查时为 `Ready`，永久下线后为 `Retired`。就绪状态与并发预算独立。例如，上限降到零时，副本仍可报告 `Ready`，新检查会因为容量不足而被拒绝。
 
 给 `shared-capacity` 或 `supervised-capacity` 指定指标端口后，抓取 `/metrics` 可同时读取容量和就绪状态。`envoy_ext_authz_readiness_state` 始终包含三个固定的 `state` 标签值：`not_ready`、`ready`、`retired`。当前状态的值为 1，另外两个为 0。下线期间，可以结合 `envoy_ext_authz_capacity_in_flight` 判断该副本是否仍有策略正在执行。自建指标端点可调用 `readiness.prometheus_text()` 导出同一组序列。[双副本联调记录](verification/readiness-metrics-results.json)
+
+`envoy_ext_authz_readiness_rejected_total` 统计实际到达鉴权服务、因就绪状态被拒绝的 `Authorization/Check` 调用。标签 `state="not_ready"` 表示临时撤出，`state="retired"` 表示永久下线。共用同一个 `Readiness` 的监听器合并计数，恢复接流后保留累计值。健康探测和因无健康端点而在 Envoy 直接返回的 503 均不会增加该计数。业务代码可用 `readiness.snapshot()` 同时读取状态和两项计数。[真实网关测试结果](verification/readiness-rejection-results.json)
 
 同一副本的异步监听器可以共用一个 `Readiness` 和一个 `PolicyCapacity`。下线时先调用 `readiness.retire()`，让这些监听器停止接收新检查，再调用 `budget.wait_idle()` 等待最后一个策略释放名额。预算已经空闲时立即返回。
 

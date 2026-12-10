@@ -391,7 +391,8 @@ def verify_shared_capacity(args, tmp, upstream, envoy):
 
         listener_rejections = [0, 0]
 
-        def verify_capacity(replica, active, peak, rejected, label, limit=3, readiness="ready"):
+        def verify_capacity(replica, active, peak, rejected, label, limit=3, readiness="ready",
+                            not_ready_rejected=0, retired_rejected=0):
             response, body = fetch_metrics("/metrics", port=19120 + replica)
             prefix = "envoy_ext_authz_capacity_"
             expected = {"limit": limit, "in_flight": active, "in_flight_peak": peak,
@@ -402,14 +403,19 @@ def verify_shared_capacity(args, tmp, upstream, envoy):
             state_metric = "envoy_ext_authz_readiness_state"
             expected_samples.extend(f'{state_metric}{{state="{state}"}} {int(state == readiness)}'
                                     for state in ("not_ready", "ready", "retired"))
+            refusal_metric = "envoy_ext_authz_readiness_rejected_total"
+            refusals = {"not_ready": not_ready_rejected, "retired": retired_rejected}
+            expected_samples.extend(f'{refusal_metric}{{state="{state}"}} {count}'
+                                    for state, count in refusals.items())
             if (response.status != 200 or sorted(samples) != sorted(expected_samples)
+                    or f"# TYPE {refusal_metric} counter" not in lines
                     or f"# TYPE {state_metric} gauge" not in lines):
                 raise AssertionError(f"{label}: unexpected replica metrics {samples}")
             for name in expected:
                 kind = "counter" if name.endswith("_total") else "gauge"
                 if f"# TYPE {prefix}{name} {kind}" not in lines:
                     raise AssertionError(f"{label}: missing metric type for {name}")
-            cases.append({"case": label, **expected, "readiness": readiness})
+            cases.append({"case": label, **expected, "readiness": readiness, "readiness_rejected": refusals})
 
         verify_pool(4, "both replica pairs enter the gateway pool")
         if request(2) != 200:
@@ -519,7 +525,7 @@ def verify_shared_capacity(args, tmp, upstream, envoy):
                 denied(0, "retired primary listener refuses new work during drain")
                 denied(1, "retired secondary listener refuses new work during drain")
                 verify_capacity(0, 2, 3, 3, "late resize and ready commands preserve retirement",
-                                limit=4, readiness="retired")
+                                limit=4, readiness="retired", retired_rejected=2)
                 verify_capacity(1, 0, 3, 1, "peer remains ready while retired replica drains")
                 replicas[0].stdin.write(b"retire\n")
                 replicas[0].stdin.flush()
@@ -535,7 +541,7 @@ def verify_shared_capacity(args, tmp, upstream, envoy):
                 raise AssertionError("admitted requests did not reach upstream across retirement")
             wait_drain_reply(b"policy-drained")
             verify_capacity(0, 0, 3, 3, "retired replica stays withdrawn after its last policy finishes",
-                            limit=4, readiness="retired")
+                            limit=4, readiness="retired", retired_rejected=2)
             cases.append({"case": "both admitted checks finish and supervisor observes idle budget",
                           "http": 200, "upstream_requests": 2, "ack": "policy-drained"})
         replicas[0].terminate()
@@ -559,15 +565,20 @@ def verify_shared_capacity(args, tmp, upstream, envoy):
             send_reload_update(replacement, replies, b"retire -1\n", b"rejected")
         verify_pool(0, "invalid retirement deadline temporarily withdraws the replica")
         verify_capacity(0, 0, 1, 0, "temporary withdrawal is observable", readiness="not_ready")
+        denied(1, "pinned request reaches the temporarily withdrawn readiness gate")
+        verify_capacity(0, 0, 1, 0, "only the pinned check increments temporary refusals",
+                        readiness="not_ready", not_ready_rejected=1)
         replacement.stdin.write(b"ready\n")
         replacement.stdin.flush()
         verify_pool(2, "readiness recovers after a rejected retirement command")
-        verify_capacity(0, 0, 1, 0, "recovered replica reports ready")
+        verify_capacity(0, 0, 1, 0, "recovered replica reports ready", not_ready_rejected=1)
         replacement.stdin.close()
         verify_pool(0, "closed supervisor pipe withdraws both replacement listeners")
         if replacement.poll() is not None:
             raise AssertionError("withdrawn replica exited before supervisor shutdown")
-        verify_capacity(0, 0, 1, 0, "metrics stay available after control pipe closes", readiness="retired")
+        denied(0, "pinned request reaches the permanently retired readiness gate")
+        verify_capacity(0, 0, 1, 0, "metrics stay available after control pipe closes",
+                        readiness="retired", not_ready_rejected=1, retired_rejected=1)
     return cases
 
 

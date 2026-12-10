@@ -112,7 +112,14 @@ pub fn Readiness::prometheus_text(Self) -> String
 pub fn Readiness::retire(Self) -> Unit
 pub async fn Readiness::retire_and_wait(Self, PolicyCapacity, timeout_ms~ : Int32) -> Bool
 pub fn Readiness::set_ready(Self, Bool) -> Unit
+pub fn Readiness::snapshot(Self) -> ReadinessSnapshot
 pub fn Readiness::state(Self) -> ReadinessState
+
+pub struct ReadinessSnapshot {
+  state : ReadinessState
+  not_ready_rejected : UInt64
+  retired_rejected : UInt64
+}
 
 #derive(Eq, @debug.Debug)
 pub(all) enum ReadinessState {

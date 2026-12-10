@@ -4,6 +4,15 @@
 pub struct Readiness {
   priv health : @health.HealthService
   priv mut retired : Bool
+  priv mut not_ready_rejected : UInt64
+  priv mut retired_rejected : UInt64
+}
+
+///|
+pub struct ReadinessSnapshot {
+  state : ReadinessState
+  not_ready_rejected : UInt64
+  retired_rejected : UInt64
 }
 
 ///|
@@ -28,9 +37,35 @@ pub fn Readiness::state(self : Readiness) -> ReadinessState {
 }
 
 ///|
-/// Render all three fixed readiness series. Only the current state has value 1.
+/// Observe the gate and its cumulative refusals across all listeners sharing this handle.
+pub fn Readiness::snapshot(self : Readiness) -> ReadinessSnapshot {
+  {
+    state: self.state(),
+    not_ready_rejected: self.not_ready_rejected,
+    retired_rejected: self.retired_rejected,
+  }
+}
+
+///|
+fn Readiness::try_admit(self : Readiness) -> Bool {
+  match self.state() {
+    Ready => true
+    NotReady => {
+      self.not_ready_rejected += 1UL
+      false
+    }
+    Retired => {
+      self.retired_rejected += 1UL
+      false
+    }
+  }
+}
+
+///|
+/// Render the current readiness state and checks refused by the readiness gate.
 pub fn Readiness::prometheus_text(self : Readiness) -> String {
-  let (not_ready, ready, retired) = match self.state() {
+  let s = self.snapshot()
+  let (not_ready, ready, retired) = match s.state {
     NotReady => (1, 0, 0)
     Ready => (0, 1, 0)
     Retired => (0, 0, 1)
@@ -41,6 +76,10 @@ pub fn Readiness::prometheus_text(self : Readiness) -> String {
     $|envoy_ext_authz_readiness_state{state="not_ready"} \{not_ready}
     $|envoy_ext_authz_readiness_state{state="ready"} \{ready}
     $|envoy_ext_authz_readiness_state{state="retired"} \{retired}
+    $|# HELP envoy_ext_authz_readiness_rejected_total Authorization checks refused by readiness state at admission.
+    $|# TYPE envoy_ext_authz_readiness_rejected_total counter
+    $|envoy_ext_authz_readiness_rejected_total{state="not_ready"} \{s.not_ready_rejected}
+    $|envoy_ext_authz_readiness_rejected_total{state="retired"} \{s.retired_rejected}
     $|
   )
 }
@@ -48,7 +87,12 @@ pub fn Readiness::prometheus_text(self : Readiness) -> String {
 ///|
 /// Start with both the overall server and the authorization service NOT_SERVING.
 pub fn Readiness::new() -> Readiness {
-  let state = { health: @health.HealthService::new(), retired: false, }
+  let state = {
+    health: @health.HealthService::new(),
+    retired: false,
+    not_ready_rejected: 0UL,
+    retired_rejected: 0UL,
+  }
   state.set_ready(false)
   state
 }

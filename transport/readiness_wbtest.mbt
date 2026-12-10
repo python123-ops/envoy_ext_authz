@@ -79,6 +79,12 @@ async test "readiness gates sync Check while Health answers for known services" 
         assert_eq(called, before)
       }
     }
+    assert_eq(ready.snapshot().not_ready_rejected, 2UL)
+    assert_eq(ready.snapshot().retired_rejected, 0UL)
+    ready.retire()
+    assert_eq(channel.unary(check_path, req).grpc_status, 14)
+    assert_eq(ready.snapshot().not_ready_rejected, 2UL)
+    assert_eq(ready.snapshot().retired_rejected, 1UL)
   })
 }
 
