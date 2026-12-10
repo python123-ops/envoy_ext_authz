@@ -37,12 +37,43 @@ fn apply_versioned_snapshot(
 }
 
 ///|
-async fn serve_versioned_orders() -> Unit {
+fn revision_port_arg(args : ArrayView[String]) -> Int32? raise {
+  match args {
+    [] => None
+    [value] => {
+      let port = parse_readiness_port(value)
+      guard port != 19001 else {
+        fail("Revision port must differ from the authorization port")
+      }
+      Some(port)
+    }
+    _ => fail("Expected at most one revision port")
+  }
+}
+
+///|
+async fn run_versioned_listener(
+  port : Int32?,
+  revision : () -> UInt64,
+  tasks : Array[async () -> Unit],
+) -> Unit {
+  if port is Some(p) {
+    tasks.push(() => {
+      serve_text_endpoint(p, "/revision", "text/plain; charset=utf-8", () => {
+        revision().to_string() + "\n"
+      })
+    })
+  }
+  @async.any(tasks)
+}
+
+///|
+async fn serve_versioned_orders(revision_port : Int32?) -> Unit {
   let live = @transport.new_versioned_server(
     compile_reader_service(b"empty"),
     revision=0UL,
   )
-  @async.any([
+  run_versioned_listener(revision_port, () => live.current_revision(), [
     () => live.server.serve(host="127.0.0.1", port=19001),
     () => {
       read_snapshot_lines(@stdio.stdin, line => {

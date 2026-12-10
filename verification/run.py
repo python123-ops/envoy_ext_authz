@@ -208,7 +208,7 @@ def verify_request(upstream, name, expected, *, path=ORDER, headers=HEADERS, use
 def verify_async(upstream):
     cases = []
     def check_concurrency(name, current, peak):
-        response, body = fetch_metrics("/metrics")
+        response, body = fetch_admin_text("/metrics")
         lines = body.decode("utf-8").splitlines()
         if response.status != 200 or any(lines.count(f"{metric} {value}") != 1 for metric, value in [
             ("envoy_ext_authz_checks_in_flight", current), ("envoy_ext_authz_checks_in_flight_peak", peak),
@@ -393,7 +393,7 @@ def verify_shared_capacity(args, tmp, upstream, envoy):
 
         def verify_capacity(replica, active, peak, rejected, label, limit=3, readiness="ready",
                             not_ready_rejected=0, retired_rejected=0):
-            response, body = fetch_metrics("/metrics", port=19120 + replica)
+            response, body = fetch_admin_text("/metrics", port=19120 + replica)
             prefix = "envoy_ext_authz_capacity_"
             expected = {"limit": limit, "in_flight": active, "in_flight_peak": peak,
                         "rejected_total": rejected, "listener_rejected_total": listener_rejections[replica]}
@@ -1390,6 +1390,16 @@ def verify_reload(args, tmp, upstream, envoy):
     return cases
 
 
+def read_revision(expected):
+    response, body = fetch_admin_text("/revision")
+    if (response.status != 200 or body != (expected + "\n").encode("ascii")
+            or response.headers.get_content_type() != "text/plain"
+            or response.headers.get_content_charset() != "utf-8"
+            or response.headers.get("Cache-Control") != "no-store"):
+        raise AssertionError(f"unexpected revision response: {response.status} {body!r}")
+    return body.decode("ascii").rstrip("\n")
+
+
 def verify_versioned_reload(args, tmp, upstream, envoy):
     service_log = tmp / "versioned-authz.log"
     cases = []
@@ -1398,10 +1408,16 @@ def verify_versioned_reload(args, tmp, upstream, envoy):
     alice = {**HEADERS, "x-authenticated-user": "forged"}
 
     with ExitStack() as processes:
-        service = processes.enter_context(running([str(args.server), "reload-versioned"], service_log,
+        service = processes.enter_context(running([str(args.server), "reload-versioned", "19006"], service_log,
                                                   19001, stdin=subprocess.PIPE))
         processes.enter_context(running(envoy + [str(CONFIG)], tmp / "versioned-envoy.log", 19000))
         output = processes.enter_context(service_log.open("rb"))
+        cases.append({"case": "initial revision is readable before any snapshot", "revision": read_revision("0")})
+        for path, method, status in [("/revision", "POST", 405), ("/metrics", "GET", 404)]:
+            response, _ = fetch_admin_text(path, method)
+            if response.status != status or (status == 405 and response.headers.get("Allow") != "GET"):
+                raise AssertionError("unexpected revision endpoint routing or allowed methods")
+            cases.append({"case": f"{method} {path} on the revision listener", "http": response.status})
 
         def send(command, expected):
             data = (command + "\n").encode("ascii")
@@ -1414,6 +1430,7 @@ def verify_versioned_reload(args, tmp, upstream, envoy):
                                   user="alice" if status == 200 else None,
                                   upstream_authorization=False if status == 200 else None)
             case["snapshot_acks"] = pending.copy()
+            case["revision"] = read_revision(pending[-1].split()[-1])
             pending.clear()
             cases.append(case)
 
@@ -1465,7 +1482,7 @@ def verify_checkpoint(args, tmp, upstream, envoy):
     directory = tmp / "checkpoint"
     directory.mkdir(mode=0o700)
     active = directory / "policy.snapshot"
-    command = [str(args.server), "reload-checkpoint", str(directory)]
+    command = [str(args.server), "reload-checkpoint", str(directory), "19006"]
     initialize = [str(args.server), "checkpoint-init", str(directory)]
     config = yaml.safe_load(CONFIG.read_text())
     authz = next(c for c in config["static_resources"]["clusters"] if c["name"] == "authz")
@@ -1535,6 +1552,7 @@ def verify_checkpoint(args, tmp, upstream, envoy):
         if not saved or active.read_bytes() != saved:
             raise AssertionError("reinitialization changed the persisted policy")
         with instance("after-revocation", admin_port) as (service, update):
+            cases.append({"case": "restored revocation revision before any update", "revision": read_revision("2")})
             check("revocation survives SIGKILL and refused reinitialization", 403,
                   previous_exit_signal="SIGKILL", reinit_exit=code)
             ack = update(b"1 acme=alice", b"stale 2")
@@ -1547,6 +1565,7 @@ def verify_checkpoint(args, tmp, upstream, envoy):
             crash(service)
 
         with instance("after-grant", admin_port) as (service, update):
+            cases.append({"case": "restored grant revision before any update", "revision": read_revision("3")})
             check("acknowledged reader grant survives immediate SIGKILL", 200, "bob",
                   previous_exit_signal="SIGKILL", before_crash_ack=ack)
             ack = update(b"3 acme=alice", b"current 3")
@@ -1562,7 +1581,7 @@ def verify_checkpoint(args, tmp, upstream, envoy):
     return cases
 
 
-def fetch_metrics(path, method="GET", port=19006):
+def fetch_admin_text(path, method="GET", port=19006):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
     try:
         conn.request(method, path)
@@ -1585,7 +1604,7 @@ def verify_metrics(args, tmp, upstream, envoy):
     common = {"Host": host, "x-request-reference": marker, "x-authenticated-user": "metrics-forged-user"}
 
     def scrape():
-        response, body = fetch_metrics("/metrics")
+        response, body = fetch_admin_text("/metrics")
         headers = response.headers
         if (response.status != 200 or len(headers.get_all("Content-Type", [])) != 1
                 or headers.get_content_type() != "text/plain" or headers.get_param("version") != "0.0.4"
@@ -1635,10 +1654,10 @@ def verify_metrics(args, tmp, upstream, envoy):
                 previous = current
 
             before = upstream.requests
-            response, _ = fetch_metrics("/unknown")
+            response, _ = fetch_admin_text("/unknown")
             if response.status != 404:
                 raise AssertionError(f"metrics: unknown path returned {response.status}")
-            method_response, _ = fetch_metrics("/metrics", "POST")
+            method_response, _ = fetch_admin_text("/metrics", "POST")
             if method_response.status != 405 or method_response.headers.get_all("Allow", []) != ["GET"]:
                 raise AssertionError("metrics: POST must return HTTP 405 with Allow: GET")
             after = scrape()

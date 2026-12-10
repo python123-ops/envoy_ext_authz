@@ -38,6 +38,21 @@ async test "control read failure withdraws readiness and propagates" {
 }
 
 ///|
+test "revision listener is optional and requires a distinct valid port" {
+  assert_eq(revision_port_arg([]), None)
+  assert_eq(revision_port_arg(["19006"]), Some(19006))
+  for args in [["19001"], ["0"], ["65536"], ["19006", "19007"]] {
+    let invalid = try {
+      ignore(revision_port_arg(args[:]))
+      false
+    } catch {
+      _ => true
+    }
+    assert_true(invalid)
+  }
+}
+
+///|
 test "readiness port accepts only integers within the TCP port range" {
   for (text, port) in [("1", 1), ("19004", 19004), ("65535", 65535)] {
     assert_eq(parse_readiness_port(text), port)

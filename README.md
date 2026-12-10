@@ -17,7 +17,7 @@ python3 verification/run.py --demo --output _build/tenant-demo.json
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.40` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.40 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.40` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.41` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.41 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.41` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -558,6 +558,10 @@ fn install_order_snapshot(
 ```
 
 示例要求版本号使用无前导零的十进制写法，版本号、分隔空格和权限表合计最多 1024 字节。无效配置会返回 `rejected` 和当前版本号，修正后可以重试同一候选版本。需要恢复历史策略时，用更高版本号重新发布那份内容。版本顺序在单个运行中的服务器实例内生效。重启后若要继续拦截旧消息，部署方需同时恢复已保存的策略及其对应版本号，再接收订阅更新。示例每次从版本 0 和空权限表启动。[版本化订单示例](examples/server/versioned.mbt)
+
+部署程序可以单独查询每个副本已生效的版本。启动时在 `reload-versioned` 或 `reload-checkpoint <directory>` 后加上一个查询端口，例如 `moon run examples/server --target native -- reload-versioned 19006`。保持标准输入打开，在另一个终端执行 `curl -fsS http://127.0.0.1:19006/revision`。对上面的三次更新，最终读数应为 `12`。
+
+查询端口绑定在回环地址，每次 GET 从运行中的策略读取版本号，响应为十进制文本并带有 `Cache-Control: no-store`。核对目标版本时可去掉末尾换行并比较文本。判断版本先后时应按无符号 64 位整数比较。检查点模式在恢复策略后才开放查询。[版本查询联调结果](verification/policy-revision-results.json)
 
 ### 进程重启后恢复已生效的策略
 

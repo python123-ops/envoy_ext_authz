@@ -1,10 +1,13 @@
 ///|
-async fn serve_checkpoint_orders(directory : String) -> Unit {
+async fn serve_checkpoint_orders(
+  directory : String,
+  revision_port : Int32?,
+) -> Unit {
   @transport.with_checkpoint_server(
     directory,
     bytes => compile_reader_service(bytes[:]),
     live => {
-      @async.any([
+      run_versioned_listener(revision_port, () => live.current_revision(), [
         () => live.server.serve(host="127.0.0.1", port=19001),
         () => {
           read_snapshot_lines(@stdio.stdin, line => {
