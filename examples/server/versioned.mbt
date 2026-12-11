@@ -1,15 +1,19 @@
 ///|
-fn parse_snapshot_line(line : BytesView) -> @transport.PolicySnapshot raise {
-  guard line.length() <= max_snapshot_bytes &&
-    line.find(b" ") is Some(separator) &&
-    separator > 0 &&
-    separator <= 20 else {
+fn parse_revision_prefix(line : BytesView) -> (UInt64, BytesView) raise {
+  guard line.find(b" ") is Some(separator) && separator > 0 && separator <= 20 else {
     fail("Expected a decimal revision followed by a reader snapshot")
   }
   let field = @utf8.decode(line[:separator])
   let revision = @string.parse_uint64(field, radix=10)
   guard revision.to_string() == field else { fail("Invalid decimal revision") }
-  { revision, payload: line[separator + 1:].to_owned(), }
+  (revision, line[separator + 1:])
+}
+
+///|
+fn parse_snapshot_line(line : BytesView) -> @transport.PolicySnapshot raise {
+  guard line.length() <= max_snapshot_bytes else { fail("Snapshot too long") }
+  let (revision, payload) = parse_revision_prefix(line)
+  { revision, payload: payload.to_owned(), }
 }
 
 ///|

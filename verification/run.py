@@ -1296,7 +1296,7 @@ def verify_recent_mfa(args, directory, upstream, envoy, key, valid):
 
 
 def is_reload_ack(line):
-    return line.partition(b" ")[0] in (b"applied", b"rejected", b"current", b"stale", b"conflict")
+    return line.partition(b" ")[0] in (b"applied", b"rejected", b"current", b"stale", b"conflict", b"base-mismatch")
 
 
 def send_reload_update(process, output, data, expected):
@@ -1567,7 +1567,9 @@ def verify_checkpoint(args, tmp, upstream, envoy):
                 raise AssertionError("revision conflict changed the committed checkpoint")
             ack = update(b"3 acme=unknown", b"rejected 2")
             check("invalid candidate leaves restored revision unchanged", 403, snapshot_ack=ack)
-            ack = update(b"3 acme=bob", b"applied 3")
+            ack = update(b"if-current 02 3 acme=alice", b"rejected 2")
+            check("malformed expected revision preserves revocation", 403, snapshot_ack=ack)
+            ack = update(b"if-current 2 3 acme=bob", b"applied 3")
             crash(service)
 
         with instance("after-grant", admin_port, strict=True) as (service, update):
@@ -1578,6 +1580,18 @@ def verify_checkpoint(args, tmp, upstream, envoy):
             check("restored grant keeps its subject and revision", 403, snapshot_ack=ack)
             check("original reader retains access after revision conflict", 200, "bob",
                   revision=read_revision("3"))
+            saved_grant = active.read_bytes()
+            ack = update(b"if-current 2 4 acme=alice", b"base-mismatch 3")
+            check("higher target from an outdated base cannot replace the restored grant", 403,
+                  snapshot_ack=ack, revision=read_revision("3"))
+            ack = update(b"if-current 2 3 acme=bob", b"base-mismatch 3")
+            check("conditional retry checks the base before acknowledging an equal target", 200, "bob",
+                  snapshot_ack=ack)
+            if active.read_bytes() != saved_grant:
+                raise AssertionError("failed precondition modified checkpoint bytes")
+            ack = update(b"if-current 3 4 empty", b"applied 4")
+            check("revocation from the refreshed base takes effect", 403, "bob",
+                  snapshot_ack=ack, revision=read_revision("4"))
             service.stdin.close()
             if service.wait(timeout=5) != 0:
                 raise AssertionError("checkpoint service failed to stop on EOF")

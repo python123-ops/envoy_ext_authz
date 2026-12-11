@@ -19,6 +19,13 @@ pub(all) suberror CheckpointRevisionConflict {
 }
 
 ///|
+/// The caller's expected revision and the installed revision, respectively.
+#derive(Debug)
+pub(all) suberror CheckpointPreconditionError {
+  BaseRevisionMismatch(UInt64, UInt64)
+}
+
+///|
 /// An exclusive, process-restart checkpoint in a trusted local directory.
 pub struct CheckpointStore {
   priv snapshot_path : String
@@ -168,12 +175,14 @@ pub fn CheckpointStore::current(self : CheckpointStore) -> PolicySnapshot {
 ///|
 /// Publish a newer snapshot with a synced, same-directory atomic rename.
 /// With reject_conflicts enabled, equal revisions require byte-identical payloads.
+/// expected_revision is checked under the writer lock before resolving retries.
 pub async fn CheckpointStore::save_if_newer(
   self : CheckpointStore,
   next : PolicySnapshot,
   reject_conflicts~ : Bool = false,
+  expected_revision? : UInt64,
 ) -> PolicyUpdate {
-  self.commit_if_newer(next, reject_conflicts~, () => ())
+  self.commit_if_newer(next, reject_conflicts~, expected_revision?, () => ())
 }
 
 ///|
@@ -181,6 +190,7 @@ async fn CheckpointStore::commit_if_newer(
   self : CheckpointStore,
   next : PolicySnapshot,
   reject_conflicts~ : Bool = false,
+  expected_revision? : UInt64,
   on_commit : () -> Unit,
 ) -> PolicyUpdate {
   self.mutex.acquire()
@@ -191,6 +201,9 @@ async fn CheckpointStore::commit_if_newer(
     @async.pause()
   }
   guard !self.closed else { raise StoreClosed }
+  if expected_revision is Some(expected) && expected != self.snapshot.revision {
+    raise BaseRevisionMismatch(expected, self.snapshot.revision)
+  }
   if next.revision == self.snapshot.revision {
     if reject_conflicts && next.payload != self.snapshot.payload {
       raise ConflictingRevision(next.revision)

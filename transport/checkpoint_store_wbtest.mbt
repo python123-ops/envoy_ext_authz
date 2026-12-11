@@ -190,6 +190,40 @@ async test "concurrent saves and close agree with the last committed disk revisi
 }
 
 ///|
+async test "concurrent updates from one base install only the winner even with different target revisions" {
+  with_checkpoint_directory(dir => {
+    let store = CheckpointStore::initialize(dir, {
+      revision: 5UL,
+      payload: b"initial",
+    })
+    defer store.close()
+    let publish : async (UInt64, Bytes) -> Bool = (revision, payload) => {
+      let result = store.save_if_newer(
+        { revision, payload, },
+        expected_revision=5UL,
+      ) catch {
+        BaseRevisionMismatch(5UL, actual) => {
+          assert_eq(actual, store.current().revision)
+          return false
+        }
+        err => raise err
+      }
+      assert_true(result is Applied)
+      true
+    }
+    @async.with_task_group(group => {
+      let a = group.spawn(() => publish(6UL, b"a"))
+      let b = group.spawn(() => publish(7UL, b"b"))
+      let won = a.wait()
+      assert_true(won != b.wait())
+      let committed = read_committed_checkpoint(dir + "/policy.snapshot")
+      assert_eq(committed.revision, if won { 6UL } else { 7UL })
+      assert_eq(committed.payload, if won { b"a" } else { b"b" })
+    })
+  })
+}
+
+///|
 async test "strict concurrent writers at one revision agree on a single committed payload" {
   with_checkpoint_directory(dir => {
     let store = CheckpointStore::initialize(dir, {
