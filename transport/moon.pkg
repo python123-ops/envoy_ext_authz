@@ -7,6 +7,7 @@ import {
   "moonbitlang/async/fs",
   "moonbitlang/async/os_error",
   "moonbitlang/core/bench",
+  "moonbitlang/core/encoding/hex",
   "moonbitlang/core/encoding/utf8",
   "moonbitstack/mooncred/x509",
   "moonbitstack/mooncrypt/hash/sha2",

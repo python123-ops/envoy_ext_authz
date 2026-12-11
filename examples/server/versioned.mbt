@@ -60,12 +60,20 @@ async fn run_versioned_listener(
   port : Int32?,
   revision : () -> UInt64,
   tasks : Array[async () -> Unit],
+  identity? : () -> @transport.PolicyIdentity,
 ) -> Unit {
   if port is Some(p) {
     tasks.push(() => {
-      serve_text_endpoint(p, "/revision", "text/plain; charset=utf-8", () => {
-        revision().to_string() + "\n"
-      })
+      let routes : Map[String, () -> String] = {
+        "/revision": () => revision().to_string() + "\n",
+      }
+      if identity is Some(read) {
+        routes["/checkpoint-identity"] = () => {
+          let installed = read()
+          installed.revision.to_string() + " " + installed.payload_sha256 + "\n"
+        }
+      }
+      serve_text_endpoint(p, routes, "text/plain; charset=utf-8")
     })
   }
   @async.any(tasks)

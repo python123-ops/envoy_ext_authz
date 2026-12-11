@@ -4,6 +4,28 @@ let checkpoint_v1_fixture : Bytes = b"AUTHZCP\x01\x01\x23\x45\x67\x89\xab\xcd\xe
   b"\x66\xb6\x47\xe2\x3d\xa4\x33\x2a\xc5\xbf\xdf\xab\xfc\x29\x6f\x1d\xb0\x01\x1a\x6c\x66\xa7\x0c\xec\x26\xf6\x94\x69\x35\x6f\x92\xa0"
 
 ///|
+test "checkpoint identity hashes exact payload bytes independently of revision" {
+  let snapshot : PolicySnapshot = {
+    revision: 18446744073709551615UL,
+    payload: b"\x00policy\xff",
+  }
+  let identity = snapshot.identity()
+  assert_eq(identity.revision, 18446744073709551615UL)
+  assert_eq(
+    identity.payload_sha256,
+    "25e3c67823cfe377c38b000659fd92f44888e32239b41d968c8cf544c7a2e726",
+  )
+  assert_eq(
+    { ..snapshot, revision: 0UL, }.identity().payload_sha256,
+    identity.payload_sha256,
+  )
+  assert_eq(
+    { ..snapshot, payload: b"", }.identity().payload_sha256,
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  )
+}
+
+///|
 test "v1 checkpoint matches an independent binary fixture in both directions" {
   let snapshot : PolicySnapshot = {
     revision: 0x0123456789abcdefUL,

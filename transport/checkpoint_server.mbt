@@ -15,6 +15,14 @@ pub fn[T] CheckpointServer::current_revision(
 }
 
 ///|
+/// Return revision and payload digest from a single committed snapshot.
+pub fn[T] CheckpointServer::current_identity(
+  self : CheckpointServer[T],
+) -> PolicyIdentity {
+  self.store.current().identity()
+}
+
+///|
 /// Compile the snapshot, commit it to disk, then install it for new checks.
 /// A failed build or write leaves the previously installed service in place.
 /// For valid candidates, reject_conflicts detects reuse of the installed revision

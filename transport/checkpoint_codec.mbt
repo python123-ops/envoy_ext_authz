@@ -6,6 +6,20 @@ pub(all) struct PolicySnapshot {
 }
 
 ///|
+/// Identifies the exact application payload installed at a checkpoint revision.
+#derive(Eq, Debug)
+pub struct PolicyIdentity {
+  revision : UInt64
+  payload_sha256 : String
+}
+
+///|
+pub fn PolicySnapshot::identity(self : PolicySnapshot) -> PolicyIdentity {
+  let digest = @sha2.hash(self.payload[:], kind=Sha256)
+  { revision: self.revision, payload_sha256: @hex.encode(digest[:]), }
+}
+
+///|
 let checkpoint_magic = b"AUTHZCP\x01"
 
 ///|

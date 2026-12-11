@@ -72,6 +72,7 @@ pub struct CheckpointServer[T] {
   // private fields
 }
 pub async fn[T] CheckpointServer::apply(Self[T], PolicySnapshot, reject_conflicts? : Bool, expected_revision? : UInt64) -> PolicyUpdate
+pub fn[T] CheckpointServer::current_identity(Self[T]) -> PolicyIdentity
 pub fn[T] CheckpointServer::current_revision(Self[T]) -> UInt64
 
 pub struct CheckpointStore {
@@ -100,10 +101,17 @@ pub struct PolicyCapacitySnapshot {
   listener_rejected : UInt64
 }
 
+#derive(Eq, @debug.Debug)
+pub struct PolicyIdentity {
+  revision : UInt64
+  payload_sha256 : String
+}
+
 pub(all) struct PolicySnapshot {
   revision : UInt64
   payload : Bytes
 }
+pub fn PolicySnapshot::identity(Self) -> PolicyIdentity
 
 #derive(Eq, @debug.Debug)
 pub(all) enum PolicyUpdate {

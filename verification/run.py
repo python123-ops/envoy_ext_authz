@@ -1492,6 +1492,15 @@ def verify_checkpoint(args, tmp, upstream, envoy):
     address_path = tmp / "checkpoint-admin.addr"
     cases = []
 
+    def identity(label, revision, payload):
+        digest = hashlib.sha256(payload).hexdigest()
+        expected = f"{revision} {digest}\n".encode("ascii")
+        response, body = fetch_admin_text("/checkpoint-identity")
+        if (response.status != 200 or body != expected or response.headers.get("Cache-Control") != "no-store"
+                or response.headers.get_content_type() != "text/plain"):
+            raise AssertionError(f"{label}: checkpoint identity does not match expected payload and revision")
+        cases.append({"case": label, "revision": str(revision), "payload_sha256": digest})
+
     def expect_exit(argv, *, success):
         # Keep stdin open: EOF must not be the reason a bad checkpoint exits.
         with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
@@ -1553,6 +1562,7 @@ def verify_checkpoint(args, tmp, upstream, envoy):
         if not saved or active.read_bytes() != saved:
             raise AssertionError("reinitialization changed the persisted policy")
         with instance("after-revocation", admin_port, strict=True) as (service, update):
+            identity("restored revocation identifies its exact payload", 2, b"empty")
             cases.append({"case": "restored revocation revision before any update", "revision": read_revision("2")})
             check("revocation survives SIGKILL and refused reinitialization", 403,
                   previous_exit_signal="SIGKILL", reinit_exit=code)
@@ -1565,6 +1575,7 @@ def verify_checkpoint(args, tmp, upstream, envoy):
                   revision=read_revision("2"))
             if active.read_bytes() != saved:
                 raise AssertionError("revision conflict changed the committed checkpoint")
+            identity("conflicting payload does not replace the reported identity", 2, b"empty")
             ack = update(b"3 acme=unknown", b"rejected 2")
             check("invalid candidate leaves restored revision unchanged", 403, snapshot_ack=ack)
             ack = update(b"if-current 02 3 acme=alice", b"rejected 2")
@@ -1573,6 +1584,7 @@ def verify_checkpoint(args, tmp, upstream, envoy):
             crash(service)
 
         with instance("after-grant", admin_port, strict=True) as (service, update):
+            identity("restarted replica reports the acknowledged grant payload", 3, b"acme=bob")
             cases.append({"case": "restored grant revision before any update", "revision": read_revision("3")})
             check("acknowledged reader grant survives immediate SIGKILL", 200, "bob",
                   previous_exit_signal="SIGKILL", before_crash_ack=ack)
@@ -1592,6 +1604,20 @@ def verify_checkpoint(args, tmp, upstream, envoy):
             ack = update(b"if-current 3 4 empty", b"applied 4")
             check("revocation from the refreshed base takes effect", 403, "bob",
                   snapshot_ack=ack, revision=read_revision("4"))
+            service.stdin.write(b"if-current 4 9007199254740993 acme=alice\n")
+            service.stdin.flush()
+            # Recover the result using only the read-only port, without consuming the write reply.
+            deadline = time.monotonic() + 5
+            while True:
+                response, body = fetch_admin_text("/revision")
+                if response.status == 200 and body == b"9007199254740993\n":
+                    break
+                if time.monotonic() >= deadline:
+                    raise AssertionError("conditional update did not become observable")
+                time.sleep(0.01)
+            identity("unacknowledged write can be reconciled from its exact identity",
+                     9007199254740993, b"acme=alice")
+            check("reconciled grant authorizes its intended reader", 200)
             service.stdin.close()
             if service.wait(timeout=5) != 0:
                 raise AssertionError("checkpoint service failed to stop on EOF")
