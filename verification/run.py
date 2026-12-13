@@ -1297,7 +1297,8 @@ def verify_recent_mfa(args, directory, upstream, envoy, key, valid):
 
 def is_reload_ack(line):
     return line.partition(b" ")[0] in (
-        b"applied", b"rejected", b"current", b"stale", b"conflict", b"base-mismatch", b"identity-mismatch")
+        b"applied", b"rejected", b"current", b"stale", b"conflict", b"base-mismatch", b"identity-mismatch",
+        b"revision-required", b"identity-required", b"read-only")
 
 
 def send_reload_update(process, output, data, expected):
@@ -1517,11 +1518,13 @@ def verify_checkpoint(args, tmp, upstream, envoy):
         return code
 
     @contextmanager
-    def instance(label, admin_port, *, strict=False, store=directory, requirement=()):
+    def instance(label, admin_port, *, strict=False, store=directory, requirement=(), write_policy=None):
         log = tmp / ("checkpoint-" + label + ".log")
         argv = [str(args.server), "reload-checkpoint", str(store), "19006"]
         if strict:
             argv.append("--strict-revisions")
+        if write_policy is not None:
+            argv.extend(["--write-policy", write_policy])
         argv.extend(requirement)
         with running(argv, log, 19001, stdin=subprocess.PIPE) as service, log.open("rb") as output:
             wait_for_health(admin_port, 1)
@@ -1677,6 +1680,55 @@ def verify_checkpoint(args, tmp, upstream, envoy):
             service.stdin.close()
             if service.wait(timeout=5) != 0:
                 raise AssertionError("guarded checkpoint failed to stop on EOF")
+        other_active = other_store / "policy.snapshot"
+        with instance("revision-writes", admin_port, store=other_store, write_policy="revision",
+                      requirement=("--min-revision", "3")) as (service, update):
+            before = other_active.read_bytes()
+            ack = update(b"4 empty", b"revision-required 3")
+            check("revision policy refuses a blind replacement", 200, snapshot_ack=ack)
+            ack = update(b"if-current 3 3 acme=bob", b"conflict 3")
+            check("revision policy rejects a conflicting retry without a strict flag", 403, "bob", snapshot_ack=ack)
+            if other_active.read_bytes() != before:
+                raise AssertionError("rejected revision writes changed the checkpoint")
+            ack = update(b"if-current 3 4 empty", b"applied 4")
+            check("versioned revocation succeeds under revision policy", 403, snapshot_ack=ack)
+            crash(service)
+
+        revoked = other_active.read_bytes()
+        empty_digest = hashlib.sha256(b"empty").hexdigest()
+        with instance("identity-writes", admin_port, store=other_store, write_policy="identity",
+                      requirement=("--require-identity", "4", empty_digest)) as (service, update):
+            current = identity("identity writer restores the verified revocation", 4, b"empty")
+            ack = update(b"5 acme=alice", b"identity-required 4")
+            check("blind grant cannot undo revocation in identity mode", 403, snapshot_ack=ack)
+            ack = update(b"if-current 4 5 acme=alice", b"identity-required 4")
+            check("matching revision alone cannot grant access in identity mode", 403, snapshot_ack=ack)
+            ack = update(b"if-identity " + other_base + b" 5 acme=alice", b"identity-mismatch 4")
+            check("identity writer rejects the base consumed before restart", 403, snapshot_ack=ack)
+            if other_active.read_bytes() != revoked:
+                raise AssertionError("rejected identity writes changed the revoked policy")
+            ack = update(b"if-identity " + current + b" 5 acme=bob", b"applied 5")
+            check("exact base grants only the new subject", 200, "bob", snapshot_ack=ack)
+            ack = update(b"if-identity " + current + b" 6 acme=alice", b"identity-mismatch 5")
+            check("consumed identity cannot transfer the new grant", 403, snapshot_ack=ack)
+            crash(service)
+
+        frozen = other_active.read_bytes()
+        with instance("read-only", admin_port, store=other_store, write_policy="read-only",
+                      requirement=("--require-identity", "5", bob_digest)) as (service, update):
+            current = identity("read-only replica reports the restored grant", 5, b"acme=bob")
+            for prefix, label in [(b"", "blind"), (b"if-current 5 ", "revision"),
+                                  (b"if-identity " + current + b" ", "identity")]:
+                ack = update(prefix + b"6 acme=alice", b"read-only 5")
+                check(f"read-only replica refuses {label} updates", 403, snapshot_ack=ack)
+            check("read-only replica continues serving the installed subject", 200, "bob",
+                  revision=read_revision("5"))
+            if other_active.read_bytes() != frozen or (other_store / "policy.pending").exists():
+                raise AssertionError("read-only update staged or changed checkpoint bytes")
+            service.stdin.close()
+            if service.wait(timeout=5) != 0:
+                raise AssertionError("read-only checkpoint failed to stop on EOF")
+
         saved = active.read_bytes()
         active.write_bytes(saved[:-1] + bytes([saved[-1] ^ 1]))
         code = expect_exit(command, success=False)

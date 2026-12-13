@@ -44,16 +44,17 @@ async test "snapshot control handles CRLF, the byte limit and partial input at E
 
 ///|
 test "checkpoint startup accepts canonical revision bounds and an exact identity" {
-  let (_, strict, minimum) = checkpoint_options(["--min-revision", "0"])
-  assert_false(strict)
-  assert_true(minimum is Some(MinimumRevision(0UL)))
+  let defaults = checkpoint_options(["--min-revision", "0"])
+  assert_false(defaults.reject_conflicts)
+  assert_true(defaults.write_policy is AllowUnconditional)
+  assert_true(defaults.requirement is Some(MinimumRevision(0UL)))
   let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-  let (port, strict, requirement) = checkpoint_options([
+  let options = checkpoint_options([
     "19006", "--strict-revisions", "--require-identity", "18446744073709551615",
     digest,
   ])
-  assert_true(port is Some(19006) && strict)
-  guard requirement is Some(ExactIdentity(identity)) else {
+  assert_true(options.port is Some(19006) && options.reject_conflicts)
+  guard options.requirement is Some(ExactIdentity(identity)) else {
     fail("Missing identity")
   }
   assert_eq(identity.revision, 18446744073709551615UL)
@@ -61,10 +62,33 @@ test "checkpoint startup accepts canonical revision bounds and an exact identity
 }
 
 ///|
+test "write policy composes with the startup requirement and strict revisions" {
+  let options = checkpoint_options([
+    "19006", "--strict-revisions", "--write-policy", "identity", "--min-revision",
+    "9",
+  ])
+  assert_true(options.port is Some(19006) && options.reject_conflicts)
+  assert_true(options.requirement is Some(MinimumRevision(9UL)))
+  assert_true(options.write_policy is RequireBaseIdentity)
+  assert_true(
+    checkpoint_options(["--write-policy", "revision"]).write_policy
+    is RequireBaseRevision,
+  )
+  assert_true(
+    checkpoint_options(["--write-policy", "read-only"]).write_policy is ReadOnly,
+  )
+}
+
+///|
 test "invalid or ambiguous checkpoint requirements never fall back to unguarded startup" {
   let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   for
     args in [
+      ["--write-policy"],
+      ["--write-policy", ""],
+      ["--write-policy", "unknown"],
+      ["--write-policy", "identity", "--write-policy", "revision"],
+      ["--write-policy", "read-only", "--strict-revisions"],
       ["--min-revision"],
       ["--min-revision", ""],
       ["--min-revision", "01"],

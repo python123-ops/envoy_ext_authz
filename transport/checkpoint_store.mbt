@@ -49,8 +49,28 @@ pub(all) suberror CheckpointRequirementError {
 }
 
 ///|
+/// A per-handle rule for updates after initialization or recovery.
+/// Both required-base modes also reject conflicting equal revisions.
+#derive(Eq, Debug)
+pub(all) enum CheckpointWritePolicy {
+  AllowUnconditional
+  RequireBaseRevision
+  RequireBaseIdentity
+  ReadOnly
+}
+
+///|
+#derive(Debug)
+pub(all) suberror CheckpointWriteError {
+  MissingBaseRevision
+  MissingBaseIdentity
+  ReadOnlyCheckpoint
+}
+
+///|
 /// An exclusive, process-restart checkpoint in a trusted local directory.
 pub struct CheckpointStore {
+  priv write_policy : CheckpointWritePolicy
   priv snapshot_path : String
   priv pending_path : String
   priv lock_file : @fs.File
@@ -124,6 +144,7 @@ async fn publish_checkpoint(
 async fn acquire_checkpoint_store(
   directory : String,
   initial : PolicySnapshot?,
+  write_policy~ : CheckpointWritePolicy,
   requirement? : CheckpointRequirement,
 ) -> CheckpointStore {
   guard !directory.is_empty() &&
@@ -171,6 +192,7 @@ async fn acquire_checkpoint_store(
     }
   }
   let store = {
+    write_policy,
     snapshot_path,
     pending_path,
     lock_file,
@@ -185,12 +207,14 @@ async fn acquire_checkpoint_store(
 ///|
 /// Initialize a new checkpoint in an existing directory, holding the writer
 /// lock until close. An existing snapshot always causes initialization to fail.
+/// The write policy applies to subsequent saves on the returned handle.
 pub async fn CheckpointStore::initialize(
   directory : String,
   initial : PolicySnapshot,
+  write_policy~ : CheckpointWritePolicy = AllowUnconditional,
 ) -> CheckpointStore {
   @async.protect_from_cancel(() => {
-    acquire_checkpoint_store(directory, Some(initial))
+    acquire_checkpoint_store(directory, Some(initial), write_policy~)
   })
 }
 
@@ -198,12 +222,14 @@ pub async fn CheckpointStore::initialize(
 /// Open and verify the committed checkpoint. A pending file is never loaded.
 /// Supply a trusted requirement from outside the checkpoint directory to
 /// reject an outdated or unexpected snapshot before releasing it to callers.
+/// Set write_policy on every open. It is independent of the saved policy bytes.
 pub async fn CheckpointStore::open(
   directory : String,
   requirement? : CheckpointRequirement,
+  write_policy~ : CheckpointWritePolicy = AllowUnconditional,
 ) -> CheckpointStore {
   @async.protect_from_cancel(() => {
-    acquire_checkpoint_store(directory, None, requirement?)
+    acquire_checkpoint_store(directory, None, write_policy~, requirement?)
   })
 }
 
@@ -211,6 +237,27 @@ pub async fn CheckpointStore::open(
 /// Read the last snapshot published by this handle, including after close.
 pub fn CheckpointStore::current(self : CheckpointStore) -> PolicySnapshot {
   self.snapshot
+}
+
+///|
+/// Check the shape of the request without reading mutable snapshot state.
+fn CheckpointStore::check_write_policy(
+  self : CheckpointStore,
+  expected_revision : UInt64?,
+  expected_identity : PolicyIdentity?,
+) -> Unit raise {
+  match self.write_policy {
+    AllowUnconditional => ()
+    ReadOnly => raise ReadOnlyCheckpoint
+    RequireBaseRevision =>
+      if expected_revision is None && expected_identity is None {
+        raise MissingBaseRevision
+      }
+    RequireBaseIdentity =>
+      if expected_identity is None {
+        raise MissingBaseIdentity
+      }
+  }
 }
 
 ///|
@@ -250,6 +297,7 @@ async fn CheckpointStore::commit_if_newer(
     @async.pause()
   }
   guard !self.closed else { raise StoreClosed }
+  self.check_write_policy(expected_revision, expected_identity)
   if expected_revision is Some(expected) && expected != self.snapshot.revision {
     raise BaseRevisionMismatch(expected, self.snapshot.revision)
   }
@@ -257,7 +305,8 @@ async fn CheckpointStore::commit_if_newer(
     raise BaseIdentityMismatch(self.snapshot.revision)
   }
   if next.revision == self.snapshot.revision {
-    if reject_conflicts && next.payload != self.snapshot.payload {
+    if (reject_conflicts || self.write_policy != AllowUnconditional) &&
+      next.payload != self.snapshot.payload {
       raise ConflictingRevision(next.revision)
     }
     return AlreadyCurrent

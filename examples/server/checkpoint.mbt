@@ -1,7 +1,13 @@
 ///|
-fn checkpoint_options(
-  args : ArrayView[String],
-) -> (Int32?, Bool, @transport.CheckpointRequirement?) raise {
+priv struct CheckpointOptions {
+  port : Int32?
+  reject_conflicts : Bool
+  write_policy : @transport.CheckpointWritePolicy
+  requirement : @transport.CheckpointRequirement?
+}
+
+///|
+fn checkpoint_options(args : ArrayView[String]) -> CheckpointOptions raise {
   let (remaining, requirement) : (
     ArrayView[String],
     @transport.CheckpointRequirement?,
@@ -18,11 +24,22 @@ fn checkpoint_options(
     }
     _ => (args, None)
   }
-  match remaining {
-    [.. ports, "--strict-revisions"] =>
-      (revision_port_arg(ports), true, requirement)
-    _ => (revision_port_arg(remaining), false, requirement)
+  let (prefix, write_policy) : (
+    ArrayView[String],
+    @transport.CheckpointWritePolicy,
+  ) = match remaining {
+    [.. rest, "--write-policy", "revision"] => (rest, RequireBaseRevision)
+    [.. rest, "--write-policy", "identity"] => (rest, RequireBaseIdentity)
+    [.. rest, "--write-policy", "read-only"] => (rest, ReadOnly)
+    [.., "--write-policy", _] =>
+      fail("Expected revision, identity or read-only")
+    _ => (remaining, AllowUnconditional)
   }
+  let (port, reject_conflicts) = match prefix {
+    [.. ports, "--strict-revisions"] => (revision_port_arg(ports), true)
+    _ => (revision_port_arg(prefix), false)
+  }
+  { port, reject_conflicts, write_policy, requirement, }
 }
 
 ///|
@@ -64,16 +81,15 @@ async fn apply_checkpoint_line(
 ///|
 async fn serve_checkpoint_orders(
   directory : String,
-  revision_port : Int32?,
-  reject_conflicts~ : Bool,
-  requirement? : @transport.CheckpointRequirement,
+  options : CheckpointOptions,
 ) -> Unit {
+  let { port, reject_conflicts, write_policy, requirement, } = options
   @transport.with_checkpoint_server(
     directory,
     bytes => compile_reader_service(bytes[:]),
     live => {
       run_versioned_listener(
-        revision_port,
+        port,
         () => live.current_revision(),
         [
           () => live.server.serve(host="127.0.0.1", port=19001),
@@ -82,6 +98,9 @@ async fn serve_checkpoint_orders(
               let result = update_reply(
                 apply_checkpoint_line(live, line, reject_conflicts~),
               ) catch {
+                @transport.MissingBaseRevision => "revision-required"
+                @transport.MissingBaseIdentity => "identity-required"
+                @transport.ReadOnlyCheckpoint => "read-only"
                 @transport.BaseIdentityMismatch(_) => "identity-mismatch"
                 @transport.BaseRevisionMismatch(_, _) => "base-mismatch"
                 @transport.ConflictingRevision(_) => "conflict"
@@ -97,5 +116,6 @@ async fn serve_checkpoint_orders(
       )
     },
     requirement?,
+    write_policy~,
   )
 }

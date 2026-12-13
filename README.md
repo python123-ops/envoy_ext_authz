@@ -17,7 +17,7 @@ python3 verification/run.py --demo --output _build/tenant-demo.json
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.46` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.46 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.46` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.47` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.47 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.47` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -631,6 +631,27 @@ moon run examples/server --target native -- reload-checkpoint order-checkpoint 1
 `CheckpointStore::open`、`with_checkpoint_server` 和 `with_checkpoint_async_server` 都接受 `requirement=MinimumRevision(2UL)` 或 `requirement=ExactIdentity(expected)`。从发布记录构造 `expected` 时，用 `PolicyIdentity::from_sha256` 校验版本对应的 64 位小写十六进制摘要。若不同副本可能在同一版本使用不同策略，请选择精确匹配。
 
 SDK 持有目录锁并校验文件后，在调用 `build` 和启动监听前检查条件。失败时返回 `RevisionBelowMinimum(minimum, actual)` 或 `UnexpectedCheckpoint(actual)`，释放锁并保留原文件。省略条件时沿用原有恢复行为。条件只在打开时检查，后续可以继续发布更新。若使用精确匹配，发布新版本后也要更新下次启动的预期版本和摘要。[检查点恢复联调结果](verification/checkpoint-startup-guard-results.json)
+
+### 统一限制运行中的策略更新
+
+多个发布程序共用一个鉴权服务时，可以在服务启动时指定 `write_policy`，让所有发布者都遵守同一条规则。比如第 4 版已撤销 Alice 的权限，旧脚本直接提交 `5 acme=alice` 时，以下配置会返回 `identity-required 4`，保留撤权结果。
+
+```sh
+moon run examples/server --target native -- reload-checkpoint order-checkpoint 19006 --write-policy identity --min-revision 4
+```
+
+| SDK 的 `write_policy` | 示例的 `--write-policy` | 允许的更新 | 缺少条件或禁止写入时的回执 |
+|---|---|---|---|
+| `AllowUnconditional` | 省略 | 保留原有行为，可直接提交或附带基准 | 沿用原有回执 |
+| `RequireBaseRevision` | `revision` | `if-current` 或 `if-identity` | `revision-required` |
+| `RequireBaseIdentity` | `identity` | 只接受 `if-identity` | `identity-required` |
+| `ReadOnly` | `read-only` | 继续鉴权和提供查询，拒绝所有更新 | `read-only` |
+
+`CheckpointStore::initialize`、`CheckpointStore::open`、`with_checkpoint_server` 和 `with_checkpoint_async_server` 都接受这项配置。初始化仍会写入首份快照。规则仅作用于当前打开的实例，每次重启都需要重新指定。只读模式仍要获取目录锁，不能让多个实例共用同一目录。
+
+调用 `save_if_newer` 或 `apply` 时，用 `expected_revision` 或 `expected_identity` 传入生成候选策略时采用的基准。缺少必要基准或禁止写入时，SDK 分别抛出 `MissingBaseRevision`、`MissingBaseIdentity` 或 `ReadOnlyCheckpoint`。服务在编译前拒绝这些请求，在写锁内核对基准值。两种要求基准的模式都会拒绝同版本不同原文的更新，即使调用者省略了 `reject_conflicts`。
+
+命令行参数按 `[查询端口] [--strict-revisions] [--write-policy 模式] [启动校验条件]` 排列。启动校验核对磁盘快照，写入规则约束运行期间的更新。发布通道仍需限制访问，读取摘要的权限与发布权限应分开管理。[写入规则与重启联调结果](verification/checkpoint-write-policy-results.json)
 
 ## 用 Prometheus 观察鉴权结果
 

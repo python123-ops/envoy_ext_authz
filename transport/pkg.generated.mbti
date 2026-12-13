@@ -25,9 +25,9 @@ pub fn new_versioned_server(@envoy_ext_authz.Service, revision~ : UInt64, readin
 
 pub async fn serve(@envoy_ext_authz.Service, host? : String, port? : Int32) -> Unit
 
-pub async fn[R] with_checkpoint_async_server(String, (Bytes) -> @envoy_ext_authz.AsyncService raise, async (CheckpointServer[@envoy_ext_authz.AsyncService]) -> R, requirement? : CheckpointRequirement, readiness? : Readiness, policy_timeout_ms? : Int32, max_in_flight? : Int32, shared_capacity? : PolicyCapacity) -> R
+pub async fn[R] with_checkpoint_async_server(String, (Bytes) -> @envoy_ext_authz.AsyncService raise, async (CheckpointServer[@envoy_ext_authz.AsyncService]) -> R, requirement? : CheckpointRequirement, write_policy? : CheckpointWritePolicy, readiness? : Readiness, policy_timeout_ms? : Int32, max_in_flight? : Int32, shared_capacity? : PolicyCapacity) -> R
 
-pub async fn[R] with_checkpoint_server(String, (Bytes) -> @envoy_ext_authz.Service raise, async (CheckpointServer[@envoy_ext_authz.Service]) -> R, requirement? : CheckpointRequirement, readiness? : Readiness) -> R
+pub async fn[R] with_checkpoint_server(String, (Bytes) -> @envoy_ext_authz.Service raise, async (CheckpointServer[@envoy_ext_authz.Service]) -> R, requirement? : CheckpointRequirement, write_policy? : CheckpointWritePolicy, readiness? : Readiness) -> R
 
 // Errors
 #derive(@debug.Debug)
@@ -70,6 +70,13 @@ pub(all) suberror CheckpointStoreError {
 }
 
 #derive(@debug.Debug)
+pub(all) suberror CheckpointWriteError {
+  MissingBaseRevision
+  MissingBaseIdentity
+  ReadOnlyCheckpoint
+}
+
+#derive(@debug.Debug)
 pub(all) suberror MutualTlsError {
   InvalidServerChain
   InvalidPrivateKey
@@ -97,9 +104,17 @@ pub struct CheckpointStore {
 }
 pub async fn CheckpointStore::close(Self) -> Unit nocancel
 pub fn CheckpointStore::current(Self) -> PolicySnapshot
-pub async fn CheckpointStore::initialize(String, PolicySnapshot) -> Self
-pub async fn CheckpointStore::open(String, requirement? : CheckpointRequirement) -> Self
+pub async fn CheckpointStore::initialize(String, PolicySnapshot, write_policy? : CheckpointWritePolicy) -> Self
+pub async fn CheckpointStore::open(String, requirement? : CheckpointRequirement, write_policy? : CheckpointWritePolicy) -> Self
 pub async fn CheckpointStore::save_if_newer(Self, PolicySnapshot, reject_conflicts? : Bool, expected_revision? : UInt64, expected_identity? : PolicyIdentity) -> PolicyUpdate
+
+#derive(Eq, @debug.Debug)
+pub(all) enum CheckpointWritePolicy {
+  AllowUnconditional
+  RequireBaseRevision
+  RequireBaseIdentity
+  ReadOnly
+}
 
 pub struct PolicyCapacity {
   // private fields
