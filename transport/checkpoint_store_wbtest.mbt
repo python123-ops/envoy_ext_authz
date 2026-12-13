@@ -190,6 +190,62 @@ async test "concurrent saves and close agree with the last committed disk revisi
 }
 
 ///|
+async test "writers recheck checkpoint identity under the publication lock" {
+  with_checkpoint_directory(dir => {
+    let store = CheckpointStore::initialize(dir, {
+      revision: 0UL,
+      payload: b"empty",
+    })
+    defer store.close()
+    let base = store.current().identity()
+    let publish : async (UInt64) -> Bool = revision => {
+      let result = store.save_if_newer(
+        { revision, payload: b"empty", },
+        expected_identity=base,
+      ) catch {
+        BaseIdentityMismatch(actual) => {
+          assert_eq(actual, store.current().revision)
+          return false
+        }
+        err => raise err
+      }
+      assert_true(result is Applied)
+      true
+    }
+    @async.with_task_group(group => {
+      let first = group.spawn(() => publish(1UL))
+      let second = group.spawn(() => publish(2UL))
+      let won = first.wait()
+      assert_true(won != second.wait())
+      let current = store.current()
+      assert_eq(current.revision, if won { 1UL } else { 2UL })
+      assert_eq(
+        read_committed_checkpoint(dir + "/policy.snapshot").identity(),
+        current.identity(),
+      )
+      let mismatch = try {
+        ignore(
+          store.save_if_newer(
+            current,
+            expected_identity=base,
+            expected_revision=current.revision,
+          ),
+        )
+        false
+      } catch {
+        BaseIdentityMismatch(_) => true
+        err => raise err
+      }
+      assert_true(mismatch)
+      assert_true(
+        store.save_if_newer(current, expected_identity=current.identity())
+        is AlreadyCurrent,
+      )
+    })
+  })
+}
+
+///|
 async test "concurrent updates from one base install only the winner even with different target revisions" {
   with_checkpoint_directory(dir => {
     let store = CheckpointStore::initialize(dir, {

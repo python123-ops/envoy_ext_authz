@@ -4,6 +4,28 @@ let checkpoint_v1_fixture : Bytes = b"AUTHZCP\x01\x01\x23\x45\x67\x89\xab\xcd\xe
   b"\x66\xb6\x47\xe2\x3d\xa4\x33\x2a\xc5\xbf\xdf\xab\xfc\x29\x6f\x1d\xb0\x01\x1a\x6c\x66\xa7\x0c\xec\x26\xf6\x94\x69\x35\x6f\x92\xa0"
 
 ///|
+test "a supplied identity requires exactly 64 lowercase hexadecimal digits" {
+  let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  guard PolicyIdentity::from_sha256(18446744073709551615UL, digest) is Some(id) else {
+    fail("valid digest rejected")
+  }
+  assert_eq(id.revision, 18446744073709551615UL)
+  assert_eq(id.payload_sha256, digest)
+  let prefix = digest[:63].to_owned()
+  for
+    invalid in [
+      "",
+      prefix,
+      digest + "0",
+      prefix + "F",
+      prefix + "g",
+      prefix + " ",
+    ] {
+    assert_true(PolicyIdentity::from_sha256(0UL, invalid) is None)
+  }
+}
+
+///|
 test "checkpoint identity hashes exact payload bytes independently of revision" {
   let snapshot : PolicySnapshot = {
     revision: 18446744073709551615UL,

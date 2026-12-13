@@ -14,6 +14,21 @@ pub struct PolicyIdentity {
 }
 
 ///|
+/// Reconstruct an identity from a revision and a canonical lowercase SHA-256 digest.
+pub fn PolicyIdentity::from_sha256(
+  revision : UInt64,
+  payload_sha256 : String,
+) -> PolicyIdentity? {
+  guard payload_sha256.length() == 64 &&
+    payload_sha256
+    .iter()
+    .all(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) else {
+    return None
+  }
+  Some({ revision, payload_sha256, })
+}
+
+///|
 pub fn PolicySnapshot::identity(self : PolicySnapshot) -> PolicyIdentity {
   let digest = @sha2.hash(self.payload[:], kind=Sha256)
   { revision: self.revision, payload_sha256: @hex.encode(digest[:]), }

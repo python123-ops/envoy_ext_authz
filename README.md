@@ -17,7 +17,7 @@ python3 verification/run.py --demo --output _build/tenant-demo.json
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.44` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.44 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.44` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.45` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.45 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.45` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -568,6 +568,19 @@ fn install_order_snapshot(
 发布回执丢失时，可在检查点模式的查询端口执行 `curl -fsS http://127.0.0.1:19006/checkpoint-identity`。一次 GET 返回同一份已提交快照的十进制版本号和小写 SHA-256 摘要，两项以一个空格分隔，行尾为换行。摘要覆盖提交的策略原文字节。例如，命令 `if-current 4 5 acme=alice` 的摘要输入只有 `acme=alice`。将两个字段都与预期值核对，即可确认此刻生效的策略。后续发布会改变读数。
 
 在 MoonBit 中，候选快照调用 `snapshot.identity()`，运行中的检查点服务调用 `live.current_identity()`。两个方法都返回 `PolicyIdentity`，可直接比较。[发布回执与检查点恢复联调结果](verification/checkpoint-identity-results.json)
+
+### 按基准策略的版本和内容发布
+
+两个副本可能都运行版本 3，但一个授权 Alice，另一个授权 Bob。发布时可把生成新策略所依据的版本号和摘要一并提交。检查点示例接受 `if-identity <基准版本> <基准摘要> <目标版本> <策略原文>`。例如，以下命令读取本机副本的基准并生成撤权指令。确认当前版本低于 4 后，将输出的一行写入服务的标准输入。
+
+```sh
+base=$(curl -fsS http://127.0.0.1:19006/checkpoint-identity) &&
+  printf 'if-identity %s 4 empty\n' "$base"
+```
+
+基准版本或原文摘要有一项不匹配，服务就会返回 `identity-mismatch <当前版本>`。此时应重新读取已生效策略，核对变更后再发布。摘要必须是 64 位小写十六进制字符串，整行指令最多 1024 字节。格式错误时返回 `rejected <当前版本>`。
+
+SDK 的 `CheckpointServer::apply` 和 `CheckpointStore::save_if_newer` 接受 `expected_identity`。可直接传入 `live.current_identity()` 的读数，也可以用 `PolicyIdentity::from_sha256(revision, digest)` 校验并构造基准。服务在写入锁内核对基准，失败时抛出 `BaseIdentityMismatch(actual_revision)`。若同时传入 `expected_revision`，服务先核对该版本，两项条件都满足后才判断目标版本是否重复或过期。[双检查点与重启联调结果](verification/checkpoint-identity-guard-results.json)
 
 如果发布方根据读到的策略生成新策略，可以给检查点更新附上基准版本。假设刚从 `/revision` 读到 `2`，发送 `if-current 2 3 acme=bob` 会在写入锁内核对版本 2，再安装版本 3。另一发布方随后发送 `if-current 2 4 acme=alice` 会收到 `base-mismatch 3`，即使目标版本 4 更高。此时应基于最新策略重新生成候选内容。重试也会核对基准版本。原命令成功后再次发送，回复同样是 `base-mismatch 3`。
 

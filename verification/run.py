@@ -1296,7 +1296,8 @@ def verify_recent_mfa(args, directory, upstream, envoy, key, valid):
 
 
 def is_reload_ack(line):
-    return line.partition(b" ")[0] in (b"applied", b"rejected", b"current", b"stale", b"conflict", b"base-mismatch")
+    return line.partition(b" ")[0] in (
+        b"applied", b"rejected", b"current", b"stale", b"conflict", b"base-mismatch", b"identity-mismatch")
 
 
 def send_reload_update(process, output, data, expected):
@@ -1500,6 +1501,7 @@ def verify_checkpoint(args, tmp, upstream, envoy):
                 or response.headers.get_content_type() != "text/plain"):
             raise AssertionError(f"{label}: checkpoint identity does not match expected payload and revision")
         cases.append({"case": label, "revision": str(revision), "payload_sha256": digest})
+        return body.rstrip(b"\n")
 
     def expect_exit(argv, *, success):
         # Keep stdin open: EOF must not be the reason a bad checkpoint exits.
@@ -1515,9 +1517,11 @@ def verify_checkpoint(args, tmp, upstream, envoy):
         return code
 
     @contextmanager
-    def instance(label, admin_port, *, strict=False):
+    def instance(label, admin_port, *, strict=False, store=directory):
         log = tmp / ("checkpoint-" + label + ".log")
-        argv = command + ["--strict-revisions"] if strict else command
+        argv = [str(args.server), "reload-checkpoint", str(store), "19006"]
+        if strict:
+            argv.append("--strict-revisions")
         with running(argv, log, 19001, stdin=subprocess.PIPE) as service, log.open("rb") as output:
             wait_for_health(admin_port, 1)
 
@@ -1583,8 +1587,19 @@ def verify_checkpoint(args, tmp, upstream, envoy):
             ack = update(b"if-current 2 3 acme=bob", b"applied 3")
             crash(service)
 
+        other_store = tmp / "other-checkpoint"
+        other_store.mkdir(mode=0o700)
+        expect_exit([str(args.server), "checkpoint-init", str(other_store)], success=True)
+        with instance("other-grant", admin_port, store=other_store) as (service, update):
+            other_ack = update(b"3 acme=alice", b"applied 3")
+            check("independent checkpoint grants Alice at revision three", 200, snapshot_ack=other_ack)
+            other_base = identity("independent checkpoint identifies Alice's policy", 3, b"acme=alice")
+            service.stdin.close()
+            if service.wait(timeout=5) != 0:
+                raise AssertionError("independent checkpoint failed to stop")
+
         with instance("after-grant", admin_port, strict=True) as (service, update):
-            identity("restarted replica reports the acknowledged grant payload", 3, b"acme=bob")
+            base = identity("restarted replica reports the acknowledged grant payload", 3, b"acme=bob")
             cases.append({"case": "restored grant revision before any update", "revision": read_revision("3")})
             check("acknowledged reader grant survives immediate SIGKILL", 200, "bob",
                   previous_exit_signal="SIGKILL", before_crash_ack=ack)
@@ -1593,6 +1608,12 @@ def verify_checkpoint(args, tmp, upstream, envoy):
             check("original reader retains access after revision conflict", 200, "bob",
                   revision=read_revision("3"))
             saved_grant = active.read_bytes()
+            ack = update(b"if-identity " + other_base + b" 4 acme=alice", b"identity-mismatch 3")
+            check("equal revisions with different base payloads cannot transfer grants", 403, snapshot_ack=ack)
+            ack = update(b"if-identity 2 " + base.split()[1] + b" 4 empty", b"identity-mismatch 3")
+            check("matching digest with wrong base revision retains Bob's grant", 200, "bob", snapshot_ack=ack)
+            ack = update(b"if-identity " + base[:-1] + b" 4 empty", b"rejected 3")
+            check("truncated identity cannot revoke a grant", 200, "bob", snapshot_ack=ack)
             ack = update(b"if-current 2 4 acme=alice", b"base-mismatch 3")
             check("higher target from an outdated base cannot replace the restored grant", 403,
                   snapshot_ack=ack, revision=read_revision("3"))
@@ -1601,9 +1622,12 @@ def verify_checkpoint(args, tmp, upstream, envoy):
                   snapshot_ack=ack)
             if active.read_bytes() != saved_grant:
                 raise AssertionError("failed precondition modified checkpoint bytes")
-            ack = update(b"if-current 3 4 empty", b"applied 4")
+            ack = update(b"if-identity " + base + b" 4 empty", b"applied 4")
             check("revocation from the refreshed base takes effect", 403, "bob",
                   snapshot_ack=ack, revision=read_revision("4"))
+            ack = update(b"if-identity " + base + b" 5 acme=bob", b"identity-mismatch 4")
+            check("consumed base cannot undo the revocation", 403, "bob", snapshot_ack=ack)
+            identity("verified update publishes the new identity", 4, b"empty")
             service.stdin.write(b"if-current 4 9007199254740993 acme=alice\n")
             service.stdin.flush()
             # Recover the result using only the read-only port, without consuming the write reply.

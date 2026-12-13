@@ -26,6 +26,13 @@ pub(all) suberror CheckpointPreconditionError {
 }
 
 ///|
+/// The expected identity differs from the installed checkpoint at this revision.
+#derive(Debug)
+pub(all) suberror CheckpointIdentityError {
+  BaseIdentityMismatch(UInt64)
+}
+
+///|
 /// An exclusive, process-restart checkpoint in a trusted local directory.
 pub struct CheckpointStore {
   priv snapshot_path : String
@@ -175,14 +182,21 @@ pub fn CheckpointStore::current(self : CheckpointStore) -> PolicySnapshot {
 ///|
 /// Publish a newer snapshot with a synced, same-directory atomic rename.
 /// With reject_conflicts enabled, equal revisions require byte-identical payloads.
-/// expected_revision is checked under the writer lock before resolving retries.
+/// Both optional preconditions must match under the writer lock before resolving retries.
 pub async fn CheckpointStore::save_if_newer(
   self : CheckpointStore,
   next : PolicySnapshot,
   reject_conflicts~ : Bool = false,
   expected_revision? : UInt64,
+  expected_identity? : PolicyIdentity,
 ) -> PolicyUpdate {
-  self.commit_if_newer(next, reject_conflicts~, expected_revision?, () => ())
+  self.commit_if_newer(
+    next,
+    reject_conflicts~,
+    expected_revision?,
+    expected_identity?,
+    () => (),
+  )
 }
 
 ///|
@@ -191,6 +205,7 @@ async fn CheckpointStore::commit_if_newer(
   next : PolicySnapshot,
   reject_conflicts~ : Bool = false,
   expected_revision? : UInt64,
+  expected_identity? : PolicyIdentity,
   on_commit : () -> Unit,
 ) -> PolicyUpdate {
   self.mutex.acquire()
@@ -203,6 +218,9 @@ async fn CheckpointStore::commit_if_newer(
   guard !self.closed else { raise StoreClosed }
   if expected_revision is Some(expected) && expected != self.snapshot.revision {
     raise BaseRevisionMismatch(expected, self.snapshot.revision)
+  }
+  if expected_identity is Some(base) && base != self.snapshot.identity() {
+    raise BaseIdentityMismatch(self.snapshot.revision)
   }
   if next.revision == self.snapshot.revision {
     if reject_conflicts && next.payload != self.snapshot.payload {

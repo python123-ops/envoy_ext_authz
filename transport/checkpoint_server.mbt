@@ -28,20 +28,26 @@ pub fn[T] CheckpointServer::current_identity(
 /// For valid candidates, reject_conflicts detects reuse of the installed revision
 /// with different payload bytes, including after checkpoint recovery.
 /// Supply expected_revision to publish only against that installed base.
+/// expected_identity also verifies the SHA-256 digest of the installed payload.
 pub async fn[T] CheckpointServer::apply(
   self : CheckpointServer[T],
   snapshot : PolicySnapshot,
   reject_conflicts~ : Bool = false,
   expected_revision? : UInt64,
+  expected_identity? : PolicyIdentity,
 ) -> PolicyUpdate {
   guard snapshot.payload.length() <= checkpoint_max_payload_bytes else {
     raise CheckpointStoreError::InvalidSnapshotSize
   }
   let next = (self.build)(snapshot.payload)
   // Switch the compiled service under the same writer lock as the file commit.
-  self.store.commit_if_newer(snapshot, reject_conflicts~, expected_revision?, () => {
-    ignore(self.live.replace_if_newer(next, revision=snapshot.revision))
-  })
+  self.store.commit_if_newer(
+    snapshot,
+    reject_conflicts~,
+    expected_revision?,
+    expected_identity?,
+    () => ignore(self.live.replace_if_newer(next, revision=snapshot.revision)),
+  )
 }
 
 ///|
