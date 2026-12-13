@@ -33,6 +33,22 @@ pub(all) suberror CheckpointIdentityError {
 }
 
 ///|
+/// A deployment-supplied condition checked once when opening a checkpoint.
+#derive(Eq, Debug)
+pub(all) enum CheckpointRequirement {
+  MinimumRevision(UInt64)
+  ExactIdentity(PolicyIdentity)
+}
+
+///|
+/// The minimum and actual revision, or the revision of an unexpected policy.
+#derive(Debug)
+pub(all) suberror CheckpointRequirementError {
+  RevisionBelowMinimum(UInt64, UInt64)
+  UnexpectedCheckpoint(UInt64)
+}
+
+///|
 /// An exclusive, process-restart checkpoint in a trusted local directory.
 pub struct CheckpointStore {
   priv snapshot_path : String
@@ -108,6 +124,7 @@ async fn publish_checkpoint(
 async fn acquire_checkpoint_store(
   directory : String,
   initial : PolicySnapshot?,
+  requirement? : CheckpointRequirement,
 ) -> CheckpointStore {
   guard !directory.is_empty() &&
     !directory.contains("\u0000") &&
@@ -141,7 +158,17 @@ async fn acquire_checkpoint_store(
       publish_checkpoint(snapshot_path, pending_path, snapshot, replace=false)
       snapshot
     }
-    None => read_committed_checkpoint(snapshot_path)
+    None => {
+      let saved = read_committed_checkpoint(snapshot_path)
+      match requirement {
+        Some(MinimumRevision(minimum)) if saved.revision < minimum =>
+          raise RevisionBelowMinimum(minimum, saved.revision)
+        Some(ExactIdentity(expected)) if saved.identity() != expected =>
+          raise UnexpectedCheckpoint(saved.revision)
+        _ => ()
+      }
+      saved
+    }
   }
   let store = {
     snapshot_path,
@@ -169,8 +196,15 @@ pub async fn CheckpointStore::initialize(
 
 ///|
 /// Open and verify the committed checkpoint. A pending file is never loaded.
-pub async fn CheckpointStore::open(directory : String) -> CheckpointStore {
-  @async.protect_from_cancel(() => acquire_checkpoint_store(directory, None))
+/// Supply a trusted requirement from outside the checkpoint directory to
+/// reject an outdated or unexpected snapshot before releasing it to callers.
+pub async fn CheckpointStore::open(
+  directory : String,
+  requirement? : CheckpointRequirement,
+) -> CheckpointStore {
+  @async.protect_from_cancel(() => {
+    acquire_checkpoint_store(directory, None, requirement?)
+  })
 }
 
 ///|

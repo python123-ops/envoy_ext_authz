@@ -56,8 +56,9 @@ async fn[T, R] with_checkpoint(
   build : (Bytes) -> T raise,
   start : (T, UInt64) -> VersionedServer[T] raise,
   run : async (CheckpointServer[T]) -> R,
+  requirement? : CheckpointRequirement,
 ) -> R {
-  let store = CheckpointStore::open(directory)
+  let store = CheckpointStore::open(directory, requirement?)
   defer store.close()
   let initial = store.current()
   let live = start(build(initial.payload), initial.revision)
@@ -66,11 +67,13 @@ async fn[T, R] with_checkpoint(
 
 ///|
 /// Restore and compile the saved service before handing the server to run.
+/// The optional startup requirement is checked before build and run.
 /// Run the listener and update tasks within the callback's lifetime.
 pub async fn[R] with_checkpoint_server(
   directory : String,
   build : (Bytes) -> @authz.Service raise,
   run : async (CheckpointServer[@authz.Service]) -> R,
+  requirement? : CheckpointRequirement,
   readiness? : Readiness,
 ) -> R {
   with_checkpoint(
@@ -78,16 +81,19 @@ pub async fn[R] with_checkpoint_server(
     build,
     (service, revision) => new_versioned_server(service, revision~, readiness?),
     run,
+    requirement?,
   )
 }
 
 ///|
 /// Restore an asynchronous authorization service and keep admission limits
 /// shared across all subsequent checkpoint updates.
+/// The optional startup requirement is checked before build and run.
 pub async fn[R] with_checkpoint_async_server(
   directory : String,
   build : (Bytes) -> @authz.AsyncService raise,
   run : async (CheckpointServer[@authz.AsyncService]) -> R,
+  requirement? : CheckpointRequirement,
   readiness? : Readiness,
   policy_timeout_ms~ : Int32 = default_policy_timeout_ms,
   max_in_flight~ : Int32 = default_max_in_flight,
@@ -107,5 +113,6 @@ pub async fn[R] with_checkpoint_async_server(
       )
     },
     run,
+    requirement?,
   )
 }

@@ -58,6 +58,37 @@ async test "new checkpoints require explicit initialization and a single writer"
 }
 
 ///|
+async test "startup requirements only inspect verified committed bytes" {
+  with_checkpoint_directory(dir => {
+    let saved : PolicySnapshot = { revision: 5UL, payload: b"deny", }
+    let pending : PolicySnapshot = { revision: 6UL, payload: b"allow", }
+    CheckpointStore::initialize(dir, saved).close()
+    @fs.write_file(dir + "/policy.pending", encode_checkpoint(pending))
+    let rejected = try {
+      CheckpointStore::open(dir, requirement=ExactIdentity(pending.identity())).close()
+      false
+    } catch {
+      UnexpectedCheckpoint(5UL) => true
+      err => raise err
+    }
+    assert_true(rejected)
+    let encoded = encode_checkpoint(saved)
+    let last = encoded.length() - 1
+    let damaged = encoded[:last].to_owned() +
+      Bytes::make(1, encoded[last] ^ b'\x01')
+    @fs.write_file(dir + "/policy.snapshot", damaged)
+    let corrupt = try {
+      CheckpointStore::open(dir, requirement=MinimumRevision(6UL)).close()
+      false
+    } catch {
+      InvalidSnapshotDigest => true
+      err => raise err
+    }
+    assert_true(corrupt)
+  })
+}
+
+///|
 async test "interrupted pending files never become committed snapshots" {
   with_checkpoint_directory(dir => {
     let old : PolicySnapshot = { revision: 5UL, payload: b"kept", }

@@ -8,6 +8,96 @@ fn build_checkpoint_decision(data : Bytes) -> @authz.Decision raise {
 }
 
 ///|
+async test "the minimum revision gates compilation and releases the lock on rejection" {
+  with_checkpoint_directory(dir => {
+    let saved : PolicySnapshot = { revision: 7UL, payload: b"deny", }
+    CheckpointStore::initialize(dir, saved).close()
+    let mut builds = 0
+    let mut runs = 0
+    let build = (data : Bytes) => {
+      builds += 1
+      let decision = build_checkpoint_decision(data)
+      @authz.Service::new(_ => decision, allowed_headers=[], identity_headers=[])
+    }
+    let rejected = try {
+      with_checkpoint_server(
+        dir,
+        build,
+        _ => runs += 1,
+        requirement=MinimumRevision(8UL),
+      )
+      false
+    } catch {
+      RevisionBelowMinimum(8UL, 7UL) => true
+      err => raise err
+    }
+    assert_true(rejected)
+    assert_eq(builds, 0)
+    assert_eq(runs, 0)
+    for minimum in [6UL, 7UL] {
+      with_checkpoint_server(
+        dir,
+        build,
+        live => {
+          runs += 1
+          assert_true(live.current_identity() == saved.identity())
+        },
+        requirement=MinimumRevision(minimum),
+      )
+    }
+    assert_eq(builds, 2)
+    assert_eq(runs, 2)
+  })
+}
+
+///|
+async test "async startup requires both identity fields and allows later updates" {
+  with_checkpoint_directory(dir => {
+    let saved : PolicySnapshot = { revision: 7UL, payload: b"deny", }
+    CheckpointStore::initialize(dir, saved).close()
+    let mut builds = 0
+    let build = (data : Bytes) => {
+      builds += 1
+      let decision = build_checkpoint_decision(data)
+      @authz.AsyncService::new(_ => decision, allowed_headers=[], identity_headers=[])
+    }
+    for other in [{ ..saved, revision: 6UL, }, { ..saved, payload: b"allow", }] {
+      let rejected = try {
+        with_checkpoint_async_server(
+          dir,
+          build,
+          _ => fail("Unexpected startup"),
+          requirement=ExactIdentity(other.identity()),
+        )
+        false
+      } catch {
+        UnexpectedCheckpoint(7UL) => true
+        err => raise err
+      }
+      assert_true(rejected)
+      assert_eq(builds, 0)
+    }
+    let next : PolicySnapshot = { revision: 8UL, payload: b"allow", }
+    with_checkpoint_async_server(
+      dir,
+      build,
+      live => {
+        assert_true(live.current_identity() == saved.identity())
+        assert_true(live.apply(next) is Applied)
+      },
+      requirement=ExactIdentity(saved.identity()),
+    )
+    assert_eq(builds, 2)
+    let reopened = CheckpointStore::open(
+      dir,
+      requirement=ExactIdentity(next.identity()),
+    )
+    defer reopened.close()
+    assert_eq(reopened.current().revision, 8UL)
+  })
+}
+
+///|
 async test "a checkpoint compiles before binding and a failed build releases the lock" {
   let directory = @fs.tmpdir(prefix="authz-checkpoint-build-")
   defer @fs.rmdir(directory, recursive=true)

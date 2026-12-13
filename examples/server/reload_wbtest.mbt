@@ -43,6 +43,53 @@ async test "snapshot control handles CRLF, the byte limit and partial input at E
 }
 
 ///|
+test "checkpoint startup accepts canonical revision bounds and an exact identity" {
+  let (_, strict, minimum) = checkpoint_options(["--min-revision", "0"])
+  assert_false(strict)
+  assert_true(minimum is Some(MinimumRevision(0UL)))
+  let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let (port, strict, requirement) = checkpoint_options([
+    "19006", "--strict-revisions", "--require-identity", "18446744073709551615",
+    digest,
+  ])
+  assert_true(port is Some(19006) && strict)
+  guard requirement is Some(ExactIdentity(identity)) else {
+    fail("Missing identity")
+  }
+  assert_eq(identity.revision, 18446744073709551615UL)
+  assert_eq(identity.payload_sha256, digest)
+}
+
+///|
+test "invalid or ambiguous checkpoint requirements never fall back to unguarded startup" {
+  let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  for
+    args in [
+      ["--min-revision"],
+      ["--min-revision", ""],
+      ["--min-revision", "01"],
+      ["--min-revision", "-1"],
+      ["--min-revision", "+1"],
+      ["--min-revision", "18446744073709551616"],
+      ["--require-identity", "3"],
+      ["--require-identity", "3", "abc"],
+      ["--require-identity", "03", digest],
+      ["--require-identity", "3", digest + "0"],
+      ["--min-revision", "2", "--require-identity", "3", digest],
+      ["--min-revision", "3", "--min-revision", "1"],
+      ["19001", "--min-revision", "3"],
+    ] {
+    let rejected = try {
+      ignore(checkpoint_options(args[:]))
+      false
+    } catch {
+      _ => true
+    }
+    assert_true(rejected)
+  }
+}
+
+///|
 test "the control channel requires a canonical UInt64 revision and a complete snapshot" {
   let live = @transport.new_versioned_server(
     compile_reader_service(b"empty"),

@@ -1,12 +1,20 @@
 ///|
+fn parse_revision(field : String) -> UInt64 raise {
+  guard field.length() > 0 && field.length() <= 20 else {
+    fail("Invalid decimal revision")
+  }
+  let revision = @string.parse_uint64(field, radix=10)
+  guard revision.to_string() == field else { fail("Invalid decimal revision") }
+  revision
+}
+
+///|
 fn parse_revision_prefix(line : BytesView) -> (UInt64, BytesView) raise {
   guard line.find(b" ") is Some(separator) && separator > 0 && separator <= 20 else {
     fail("Expected a decimal revision followed by a reader snapshot")
   }
   let field = @utf8.decode(line[:separator])
-  let revision = @string.parse_uint64(field, radix=10)
-  guard revision.to_string() == field else { fail("Invalid decimal revision") }
-  (revision, line[separator + 1:])
+  (parse_revision(field), line[separator + 1:])
 }
 
 ///|

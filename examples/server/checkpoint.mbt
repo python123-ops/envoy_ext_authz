@@ -1,4 +1,31 @@
 ///|
+fn checkpoint_options(
+  args : ArrayView[String],
+) -> (Int32?, Bool, @transport.CheckpointRequirement?) raise {
+  let (remaining, requirement) : (
+    ArrayView[String],
+    @transport.CheckpointRequirement?,
+  ) = match args {
+    [.. rest, "--min-revision", value] =>
+      (rest, Some(MinimumRevision(parse_revision(value))))
+    [.. rest, "--require-identity", value, digest] => {
+      let revision = parse_revision(value)
+      guard @transport.PolicyIdentity::from_sha256(revision, digest)
+        is Some(identity) else {
+        fail("Invalid SHA-256 digest")
+      }
+      (rest, Some(ExactIdentity(identity)))
+    }
+    _ => (args, None)
+  }
+  match remaining {
+    [.. ports, "--strict-revisions"] =>
+      (revision_port_arg(ports), true, requirement)
+    _ => (revision_port_arg(remaining), false, requirement)
+  }
+}
+
+///|
 async fn apply_checkpoint_line(
   live : @transport.CheckpointServer[@authz.Service],
   line : BytesView,
@@ -39,6 +66,7 @@ async fn serve_checkpoint_orders(
   directory : String,
   revision_port : Int32?,
   reject_conflicts~ : Bool,
+  requirement? : @transport.CheckpointRequirement,
 ) -> Unit {
   @transport.with_checkpoint_server(
     directory,
@@ -68,5 +96,6 @@ async fn serve_checkpoint_orders(
         identity=() => live.current_identity(),
       )
     },
+    requirement?,
   )
 }

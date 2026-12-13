@@ -17,7 +17,7 @@ python3 verification/run.py --demo --output _build/tenant-demo.json
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.45` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.45 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.45` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.46` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.46 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.46` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -615,7 +615,22 @@ moon run examples/server --target native -- checkpoint-init order-checkpoint
 moon run examples/server --target native -- reload-checkpoint order-checkpoint
 ```
 
-在标准输入依次提交 `1 acme=alice` 和 `2 empty`。收到 `applied 2` 后终止并重新启动服务，再提交 `1 acme=alice`，服务会返回 `stale 2`，订单仍返回 403。每个运行实例独占一个可信的本地目录。摘要用于发现文件损坏，目录写权限和备份恢复流程决定哪些策略文件可信。将旧备份覆盖到目录也会恢复旧版本号。本版验证覆盖进程被强制结束后重启，整机断电恢复和网络文件系统未做验收。[检查点示例](examples/server/checkpoint.mbt) · [传输接口](transport/pkg.generated.mbti)
+在标准输入依次提交 `1 acme=alice` 和 `2 empty`。收到 `applied 2` 后终止并重新启动服务，再提交 `1 acme=alice`，服务会返回 `stale 2`，订单仍返回 403。每个运行实例独占一个可信的本地目录。本版验证覆盖进程被强制结束后重启，整机断电恢复和网络文件系统未做验收。[检查点示例](examples/server/checkpoint.mbt) · [传输接口](transport/pkg.generated.mbti)
+
+### 防止重启时恢复已撤销的授权
+
+完整的旧备份也能通过文件摘要校验。如果第 2 版撤销了 Alice 的权限，部署程序应在检查点目录之外保存可信的发布记录。重启时按需选用以下一条命令。第一条允许第 2 版及更新版本，第二条只接受第 2 版且策略原文恰好为 `empty` 的快照。
+
+```sh
+moon run examples/server --target native -- reload-checkpoint order-checkpoint 19006 --min-revision 2
+
+digest=$(printf %s empty | sha256sum | cut -d ' ' -f 1)
+moon run examples/server --target native -- reload-checkpoint order-checkpoint 19006 --strict-revisions --require-identity 2 "$digest"
+```
+
+`CheckpointStore::open`、`with_checkpoint_server` 和 `with_checkpoint_async_server` 都接受 `requirement=MinimumRevision(2UL)` 或 `requirement=ExactIdentity(expected)`。从发布记录构造 `expected` 时，用 `PolicyIdentity::from_sha256` 校验版本对应的 64 位小写十六进制摘要。若不同副本可能在同一版本使用不同策略，请选择精确匹配。
+
+SDK 持有目录锁并校验文件后，在调用 `build` 和启动监听前检查条件。失败时返回 `RevisionBelowMinimum(minimum, actual)` 或 `UnexpectedCheckpoint(actual)`，释放锁并保留原文件。省略条件时沿用原有恢复行为。条件只在打开时检查，后续可以继续发布更新。若使用精确匹配，发布新版本后也要更新下次启动的预期版本和摘要。[检查点恢复联调结果](verification/checkpoint-startup-guard-results.json)
 
 ## 用 Prometheus 观察鉴权结果
 

@@ -1517,11 +1517,12 @@ def verify_checkpoint(args, tmp, upstream, envoy):
         return code
 
     @contextmanager
-    def instance(label, admin_port, *, strict=False, store=directory):
+    def instance(label, admin_port, *, strict=False, store=directory, requirement=()):
         log = tmp / ("checkpoint-" + label + ".log")
         argv = [str(args.server), "reload-checkpoint", str(store), "19006"]
         if strict:
             argv.append("--strict-revisions")
+        argv.extend(requirement)
         with running(argv, log, 19001, stdin=subprocess.PIPE) as service, log.open("rb") as output:
             wait_for_health(admin_port, 1)
 
@@ -1542,6 +1543,13 @@ def verify_checkpoint(args, tmp, upstream, envoy):
                               upstream_authorization=False if status == 200 else None)
         cases.append({**case, **details})
 
+    def reject_startup(label, *requirement):
+        before = active.read_bytes()
+        code = expect_exit(command + list(requirement), success=False)
+        if active.read_bytes() != before:
+            raise AssertionError(f"{label}: failed startup modified the checkpoint")
+        check(label, 503, startup_exit=code)
+
     gateway = envoy + [str(config_path), "--admin-address-path", str(address_path)]
     with running(gateway, tmp / "checkpoint-envoy.log", 19000):
         admin_port = int(address_path.read_text().strip().rsplit(":", 1)[1])
@@ -1557,6 +1565,7 @@ def verify_checkpoint(args, tmp, upstream, envoy):
             check("initialized checkpoint has no grants", 403, snapshot_ack=ack)
             ack = update(b"1 acme=alice", b"applied 1")
             check("checkpointed grant authorizes its reader", 200, snapshot_ack=ack)
+            old_grant = active.read_bytes()
             ack = update(b"2 empty", b"applied 2")
             check("checkpointed empty policy revokes its reader", 403, snapshot_ack=ack)
             crash(service)
@@ -1565,7 +1574,13 @@ def verify_checkpoint(args, tmp, upstream, envoy):
         code = expect_exit(initialize, success=False)
         if not saved or active.read_bytes() != saved:
             raise AssertionError("reinitialization changed the persisted policy")
-        with instance("after-revocation", admin_port, strict=True) as (service, update):
+        active.write_bytes(old_grant)
+        try:
+            reject_startup("revision floor blocks a valid backup from before revocation", "--min-revision", "2")
+        finally:
+            active.write_bytes(saved)
+        with instance("after-revocation", admin_port, strict=True,
+                      requirement=("--min-revision", "2")) as (service, update):
             identity("restored revocation identifies its exact payload", 2, b"empty")
             cases.append({"case": "restored revocation revision before any update", "revision": read_revision("2")})
             check("revocation survives SIGKILL and refused reinitialization", 403,
@@ -1598,7 +1613,13 @@ def verify_checkpoint(args, tmp, upstream, envoy):
             if service.wait(timeout=5) != 0:
                 raise AssertionError("independent checkpoint failed to stop")
 
-        with instance("after-grant", admin_port, strict=True) as (service, update):
+        reject_startup("same revision from a different replica fails exact startup",
+                       "--require-identity", *other_base.decode("ascii").split())
+        bob_digest = hashlib.sha256(b"acme=bob").hexdigest()
+        reject_startup("correct payload at an unexpected revision fails exact startup",
+                       "--require-identity", "2", bob_digest)
+        with instance("after-grant", admin_port, strict=True,
+                      requirement=("--require-identity", "3", bob_digest)) as (service, update):
             base = identity("restarted replica reports the acknowledged grant payload", 3, b"acme=bob")
             cases.append({"case": "restored grant revision before any update", "revision": read_revision("3")})
             check("acknowledged reader grant survives immediate SIGKILL", 200, "bob",
@@ -1646,6 +1667,16 @@ def verify_checkpoint(args, tmp, upstream, envoy):
             if service.wait(timeout=5) != 0:
                 raise AssertionError("checkpoint service failed to stop on EOF")
 
+        reject_startup("startup floor rejects the next UInt64 above the stored revision",
+                       "--min-revision", "9007199254740994")
+        reject_startup("exact startup distinguishes adjacent revisions at the binary64 precision boundary",
+                       "--require-identity", "9007199254740992", hashlib.sha256(b"acme=alice").hexdigest())
+        with instance("above-floor", admin_port, requirement=("--min-revision", "9007199254740992")) as (service, _):
+            check("newer grant passes a startup floor above the safe integer range", 200,
+                  revision=read_revision("9007199254740993"))
+            service.stdin.close()
+            if service.wait(timeout=5) != 0:
+                raise AssertionError("guarded checkpoint failed to stop on EOF")
         saved = active.read_bytes()
         active.write_bytes(saved[:-1] + bytes([saved[-1] ^ 1]))
         code = expect_exit(command, success=False)
