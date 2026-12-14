@@ -1300,7 +1300,7 @@ def is_reload_ack(line):
         b"applied", b"rejected", b"current", b"stale", b"conflict", b"base-mismatch", b"identity-mismatch",
         b"revision-required", b"identity-required", b"read-only", b"overloaded", b"queue-timeout",
         b"updates-drained", b"updates-pending", b"draining", b"ready", b"waiting",
-        b"threshold-regression", b"readiness-disabled")
+        b"threshold-regression", b"readiness-disabled", b"target-conflict", b"readiness-mode")
 
 
 def send_reload_update(process, output, data, expected):
@@ -1874,12 +1874,13 @@ def verify_checkpoint_readiness(args, tmp, upstream, envoy):
     })
     config_path = tmp / "revision-gate.yaml"
     config_path.write_text(yaml.safe_dump(config))
-    command = [str(args.server), "reload-checkpoint", str(directory), "19006", "--ready-at-revision"]
+    command = [str(args.server), "reload-checkpoint", str(directory), "19006"]
     cases = []
 
-    def probe(name, installed, minimum, status, ack=None):
-        ready = installed >= minimum
-        expected = f"{'ready' if ready else 'waiting'} {installed} {minimum}\n".encode("ascii")
+    def probe(name, installed, minimum, status, ack=None, *, exact_ready=None):
+        ready = installed >= minimum if exact_ready is None else exact_ready
+        suffix = "" if exact_ready is None else " exact"
+        expected = f"{'ready' if ready else 'waiting'} {installed} {minimum}{suffix}\n".encode("ascii")
         response, body = fetch_admin_text("/checkpoint-readiness")
         if (response.status != 200 or body != expected or response.headers.get("Cache-Control") != "no-store"
                 or response.headers.get_content_type() != "text/plain"):
@@ -1888,15 +1889,17 @@ def verify_checkpoint_readiness(args, tmp, upstream, envoy):
         case = verify_request(upstream, name, status, user="alice" if status == 200 else None,
                               upstream_authorization=False if status == 200 else None)
         cases.append({**case, "revision": str(installed), "minimum": str(minimum),
+                      **({"exact_target": True} if exact_ready is not None else {}),
                       "healthy_authz_endpoints": healthy, **({"snapshot_ack": ack} if ack else {})})
 
     @contextmanager
-    def revision_instance(label, options):
+    def revision_instance(label, options, *, exact=False):
+        mode = ["--strict-revisions", "--ready-at-identity"] if exact else ["--ready-at-revision"]
         log = tmp / f"{label}.log"
         address_path = tmp / f"{label}.addr"
         gateway = envoy + [str(config_path), "--admin-address-path", str(address_path)]
         with ExitStack() as processes:
-            service = processes.enter_context(running(command + options, log, 19001, stdin=subprocess.PIPE))
+            service = processes.enter_context(running(command + mode + options, log, 19001, stdin=subprocess.PIPE))
             output = processes.enter_context(log.open("rb"))
             processes.enter_context(running(gateway, tmp / f"{label}-envoy.log", 19000))
             port = int(address_path.read_text().strip().rsplit(":", 1)[1])
@@ -1950,6 +1953,44 @@ def verify_checkpoint_readiness(args, tmp, upstream, envoy):
               update(b"6 acme=alice", b"current 6"))
         probe("replacement becomes healthy only after committing revocation", 7, 7, 403,
               update(b"if-current 6 7 empty", b"applied 7"))
+
+    empty = hashlib.sha256(b"empty").hexdigest()
+
+    def target(revision, sha):
+        return f"ready-identity {revision} {sha}".encode("ascii")
+
+    options = ["7", digest, "--require-identity", "7", empty]
+    with revision_instance("exact-target", options, exact=True) as (admin_port, update):
+        probe("startup identity passes but a different release digest blocks readiness", 7, 7, 503,
+              exact_ready=False)
+        probe("a revision-only command cannot relax an exact target", 7, 7, 503,
+              update(b"ready-at 7", b"readiness-mode 7"), exact_ready=False)
+        probe("an installed digest cannot replace a conflicting release target", 7, 7, 503,
+              update(target(7, empty), b"target-conflict 7"), exact_ready=False)
+        probe("truncated release digest leaves exact readiness unchanged", 7, 7, 503,
+              update(target(8, digest[:-1]), b"rejected 7"), exact_ready=False)
+        probe("announcing the next release alone cannot serve it", 7, 8, 503,
+              update(target(8, digest), b"waiting 7"), exact_ready=False)
+        probe("committing the confirmed grant activates exact readiness", 8, 8, 200,
+              update(b"8 acme=alice", b"applied 8"), exact_ready=True)
+        probe("a delayed exact target cannot displace the active release", 8, 8, 200,
+              update(target(7, digest), b"threshold-regression 8"), exact_ready=True)
+        probe("a later revision with identical bytes needs separate confirmation", 9, 8, 503,
+              update(b"9 acme=alice", b"applied 9"), exact_ready=False)
+        probe("confirming the installed revision returns the replica to service", 9, 9, 200,
+              update(target(9, digest), b"ready 9"), exact_ready=True)
+
+    with revision_instance("exact-restart", ["9", empty], exact=True) as (admin_port, update):
+        probe("a divergent grant at the release revision stays unavailable on restart", 9, 9, 503,
+              exact_ready=False)
+        probe("replaying the divergent grant cannot restore service", 9, 9, 503,
+              update(b"9 acme=alice", b"current 9"), exact_ready=False)
+        probe("strict revisions reject an in-place repair of a divergent grant", 9, 9, 503,
+              update(b"9 empty", b"conflict 9"), exact_ready=False)
+        probe("confirming a future revocation keeps the old grant unavailable", 9, 10, 503,
+              update(target(10, empty), b"waiting 9"), exact_ready=False)
+        probe("the confirmed revocation restores health and denies Alice", 10, 10, 403,
+              update(b"10 empty", b"applied 10"), exact_ready=True)
 
     return cases
 

@@ -125,10 +125,32 @@ test "revision readiness composes with startup validation and update limits" {
 }
 
 ///|
+test "exact readiness and startup identities can target different policy revisions" {
+  let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let options = checkpoint_options([
+    "19006", "--strict-revisions", "--write-policy", "identity", "--ready-at-identity",
+    "18446744073709551615", digest, "--require-identity", "1", digest,
+  ])
+  assert_true(options.ready_at_revision is None)
+  assert_true(
+    options.ready_at_identity ==
+    @transport.PolicyIdentity::from_sha256(18446744073709551615UL, digest),
+  )
+  assert_true(options.requirement is Some(ExactIdentity({ revision: 1UL, .. })))
+}
+
+///|
 test "invalid or ambiguous checkpoint requirements never fall back to unguarded startup" {
   let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   for
     args in [
+      ["--ready-at-identity", "2"],
+      ["--ready-at-identity", "02", digest],
+      ["--ready-at-identity", "2", digest + "a"],
+      ["--ready-at-identity", "2", "missing"],
+      ["--ready-at-identity", "2", digest, "--ready-at-revision", "1"],
+      ["--ready-at-revision", "1", "--ready-at-identity", "2", digest],
+      ["--ready-at-identity", "2", digest, "--ready-at-identity", "1", digest],
       ["--ready-at-revision"],
       ["--ready-at-revision", "00"],
       ["--ready-at-revision", "-1"],

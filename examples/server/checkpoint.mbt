@@ -6,6 +6,7 @@ priv struct CheckpointOptions {
   max_concurrent_updates : Int32?
   update_queue_timeout_ms : Int32?
   ready_at_revision : UInt64?
+  ready_at_identity : @transport.PolicyIdentity?
   requirement : @transport.CheckpointRequirement?
 }
 
@@ -22,6 +23,18 @@ fn positive_checkpoint_option(value : String) -> Int32 raise {
 }
 
 ///|
+fn checkpoint_identity(
+  revision : UInt64,
+  digest : String,
+) -> @transport.PolicyIdentity raise {
+  guard @transport.PolicyIdentity::from_sha256(revision, digest)
+    is Some(identity) else {
+    fail("Invalid SHA-256 digest")
+  }
+  identity
+}
+
+///|
 fn checkpoint_options(args : ArrayView[String]) -> CheckpointOptions raise {
   let (remaining, requirement) : (
     ArrayView[String],
@@ -29,20 +42,19 @@ fn checkpoint_options(args : ArrayView[String]) -> CheckpointOptions raise {
   ) = match args {
     [.. rest, "--min-revision", value] =>
       (rest, Some(MinimumRevision(parse_revision(value))))
-    [.. rest, "--require-identity", value, digest] => {
-      let revision = parse_revision(value)
-      guard @transport.PolicyIdentity::from_sha256(revision, digest)
-        is Some(identity) else {
-        fail("Invalid SHA-256 digest")
-      }
-      (rest, Some(ExactIdentity(identity)))
-    }
+    [.. rest, "--require-identity", value, digest] =>
+      (
+        rest,
+        Some(ExactIdentity(checkpoint_identity(parse_revision(value), digest))),
+      )
     _ => (args, None)
   }
-  let (queue_args, ready_at_revision) = match remaining {
+  let (queue_args, ready_at_revision, ready_at_identity) = match remaining {
     [.. rest, "--ready-at-revision", value] =>
-      (rest, Some(parse_revision(value)))
-    _ => (remaining, None)
+      (rest, Some(parse_revision(value)), None)
+    [.. rest, "--ready-at-identity", value, digest] =>
+      (rest, None, Some(checkpoint_identity(parse_revision(value), digest)))
+    _ => (remaining, None, None)
   }
   let (limit_args, update_queue_timeout_ms) = match queue_args {
     [.. rest, "--queue-timeout-ms", value] =>
@@ -76,6 +88,7 @@ fn checkpoint_options(args : ArrayView[String]) -> CheckpointOptions raise {
     max_concurrent_updates,
     update_queue_timeout_ms,
     ready_at_revision,
+    ready_at_identity,
     requirement,
   }
 }
@@ -93,11 +106,7 @@ async fn apply_checkpoint_line(
       guard fields.length() > 65 && fields[64] == b' ' else {
         fail("Expected SHA-256 and snapshot")
       }
-      let digest = @utf8.decode(fields[:64])
-      guard @transport.PolicyIdentity::from_sha256(revision, digest)
-        is Some(base) else {
-        fail("Invalid SHA-256 digest")
-      }
+      let base = checkpoint_identity(revision, @utf8.decode(fields[:64]))
       live.apply(
         parse_snapshot_line(fields[65:]),
         reject_conflicts~,
@@ -123,6 +132,18 @@ async fn checkpoint_reply(
   reject_conflicts~ : Bool,
 ) -> String {
   match line {
+    [.. b"ready-identity ", .. rest] => {
+      let (revision, digest) = parse_revision_prefix(rest)
+      guard digest.length() == 64 else { return "rejected" }
+      live.advance_ready_identity(
+        checkpoint_identity(revision, @utf8.decode(digest)),
+      )
+      if live.revision_readiness() is Some({ ready: true, .. }) {
+        "ready"
+      } else {
+        "waiting"
+      }
+    }
     [.. b"ready-at ", .. field] => {
       let minimum = parse_revision(@utf8.decode(field))
       live.raise_ready_revision(minimum)
@@ -160,6 +181,7 @@ async fn serve_checkpoint_orders(
     max_concurrent_updates,
     update_queue_timeout_ms,
     ready_at_revision,
+    ready_at_identity,
     requirement,
   } = options
   @transport.with_checkpoint_server(
@@ -175,6 +197,8 @@ async fn serve_checkpoint_orders(
             read_snapshot_lines(@stdio.stdin, line => {
               let result = checkpoint_reply(live, line, reject_conflicts~) catch {
                 @transport.ReadyRevisionRegression(_) => "threshold-regression"
+                @transport.ReadyIdentityConflict(_) => "target-conflict"
+                @transport.ConflictingReadinessModes => "readiness-mode"
                 @transport.RevisionReadinessDisabled => "readiness-disabled"
                 @transport.UpdatesDraining => "draining"
                 @transport.UpdateLimitReached(_) => "overloaded"
@@ -203,5 +227,6 @@ async fn serve_checkpoint_orders(
     max_concurrent_updates?,
     update_queue_timeout_ms?,
     ready_at_revision?,
+    ready_at_identity?,
   )
 }

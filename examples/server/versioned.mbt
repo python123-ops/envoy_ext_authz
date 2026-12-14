@@ -90,12 +90,8 @@ async fn run_versioned_listener(
         routes["/checkpoint-readiness"] = () => {
           guard read() is Some(s) else { return "disabled\n" }
           let state = if s.ready { "ready" } else { "waiting" }
-          state +
-          " " +
-          s.installed.to_string() +
-          " " +
-          s.minimum.to_string() +
-          "\n"
+          let suffix = if s.exact_identity is Some(_) { " exact" } else { "" }
+          "\{state} \{s.installed} \{s.minimum}\{suffix}\n"
         }
       }
       serve_text_endpoint(p, routes)

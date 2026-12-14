@@ -351,7 +351,7 @@ async fn main {
       ).without_upstream_authorization()
     _ =>
       fail(
-        "Usage: server simple | trace | bearer | bearer-no-store | problems | session | credentials | api-key | paired-credentials | tenant | async | shared-capacity <port> <port> [metrics-port] | supervised-capacity <port> <port> [metrics-port] | route | principal | jwt | scopes | scope-array | roles | recent-auth | recent-mfa | order-access | reload | reload-versioned [revision-port] | checkpoint-init <directory> | reload-checkpoint <directory> [revision-port] [--strict-revisions] [--write-policy revision|identity|read-only] [--max-updates <limit>] [--queue-timeout-ms <ms>] [--ready-at-revision <revision>] [--min-revision <revision> | --require-identity <revision> <sha256>] | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
+        "Usage: server simple | trace | bearer | bearer-no-store | problems | session | credentials | api-key | paired-credentials | tenant | async | shared-capacity <port> <port> [metrics-port] | supervised-capacity <port> <port> [metrics-port] | route | principal | jwt | scopes | scope-array | roles | recent-auth | recent-mfa | order-access | reload | reload-versioned [revision-port] | checkpoint-init <directory> | reload-checkpoint <directory> [revision-port] [--strict-revisions] [--write-policy revision|identity|read-only] [--max-updates <limit>] [--queue-timeout-ms <ms>] [--ready-at-revision <revision> | --ready-at-identity <revision> <sha256>] [--min-revision <revision> | --require-identity <revision> <sha256>] | metrics | readiness [port] | mtls <chain.pem> <key.pem> <client-ca.pem>",
       )
   }
   @transport.serve(service, host="127.0.0.1", port=19001)

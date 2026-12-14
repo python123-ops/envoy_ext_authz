@@ -17,7 +17,7 @@ python3 verification/run.py --demo --output _build/tenant-demo.json
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.52` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.52 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.52` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.53` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.53 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.53` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -648,6 +648,23 @@ moon run examples/server --target native -- reload-checkpoint order-checkpoint 1
 
 接流门槛只在当前实例生效，重启时应从可信发布记录重新指定。只读或已停止更新的实例若落后于门槛，需要重新打开符合要求的检查点才能接流。[版本就绪测试](transport/checkpoint_readiness_wbtest.mbt) · [Envoy 健康检查与重启结果](verification/checkpoint-readiness-results.json)
 
+### 只让版本和策略内容都匹配的副本接流
+
+如果两个副本都报告第 7 版，一个允许 Alice 读取订单，另一个已经撤权，最低版本门槛会让两者都接流。此时可以用 `ready_at_identity=expected` 指定发布记录中的版本和策略负载的 SHA-256 摘要。同步和异步服务均支持此选项，它与 `readiness`、`ready_at_revision` 互斥。
+
+下面的发布目标是第 7 版，策略内容为不含换行的 `empty`。实际部署时，从可信发布记录获取目标，避免用待检查副本自己的快照生成预期摘要。
+
+```sh
+digest=$(printf %s empty | sha256sum | cut -d ' ' -f 1)
+moon run examples/server --target native -- reload-checkpoint order-checkpoint 19006 --strict-revisions --ready-at-identity 7 "$digest"
+```
+
+当版本相同但内容不符时，`GET /checkpoint-readiness` 返回 `waiting 7 7 exact`。两个数字依次是已安装版本和目标版本，响应中不包含摘要。此时 gRPC 健康状态为 `NOT_SERVING`，新的鉴权请求返回 `UNAVAILABLE`，更新通道仍可用。若已安装的版本更高，即使内容相同，也要等部署程序确认该版本。SDK 可通过 `live.revision_readiness()` 读取目标 `exact_identity` 和就绪状态 `ready`。
+
+修复同版本冲突时，使用更高版本发布正确策略。通过标准输入发送 `ready-identity 8 <摘要>`，或调用 `live.advance_ready_identity(expected)`，再提交对应的第 8 版策略。也可以先提交再确认。两者匹配后状态变为 `ready 8 8 exact`。重复确认同一目标有效，同版本更换目标摘要会返回 `target-conflict`，降低目标版本会返回 `threshold-regression`。
+
+重启时需要重新指定目标。`--require-identity` 单独校验启动快照，`--ready-at-identity` 控制接流，写入权限仍由发布通道和写入规则控制。[精确匹配测试](transport/checkpoint_identity_readiness_wbtest.mbt) · [Envoy 联调结果](verification/checkpoint-identity-readiness-results.json)
+
 ### 统一限制运行中的策略更新
 
 多个发布程序共用一个鉴权服务时，可以在服务启动时指定 `write_policy`，让所有发布者都遵守同一条规则。比如第 4 版已撤销 Alice 的权限，旧脚本直接提交 `5 acme=alice` 时，以下配置会返回 `identity-required 4`，保留撤权结果。
@@ -667,7 +684,7 @@ moon run examples/server --target native -- reload-checkpoint order-checkpoint 1
 
 调用 `save_if_newer` 或 `apply` 时，用 `expected_revision` 或 `expected_identity` 传入生成候选策略时采用的基准。缺少必要基准或禁止写入时，SDK 分别抛出 `MissingBaseRevision`、`MissingBaseIdentity` 或 `ReadOnlyCheckpoint`。服务在编译前拒绝这些请求，在写锁内核对基准值。两种要求基准的模式都会拒绝同版本不同原文的更新，即使调用者省略了 `reject_conflicts`。
 
-命令行参数按 `[查询端口] [--strict-revisions] [--write-policy 模式] [--max-updates 上限] [--queue-timeout-ms 毫秒数] [--ready-at-revision 接流版本] [启动校验条件]` 排列。启动校验核对磁盘快照，写入规则约束运行期间的更新。发布通道仍需限制访问，读取摘要的权限与发布权限应分开管理。[写入规则与重启联调结果](verification/checkpoint-write-policy-results.json)
+命令行参数按 `[查询端口] [--strict-revisions] [--write-policy 模式] [--max-updates 上限] [--queue-timeout-ms 毫秒数] [--ready-at-revision 接流版本 | --ready-at-identity 版本 摘要] [启动校验条件]` 排列。启动校验核对磁盘快照，写入规则约束运行期间的更新。发布通道仍需限制访问，读取摘要的权限与发布权限应分开管理。[写入规则与重启联调结果](verification/checkpoint-write-policy-results.json)
 
 ### 限制同时处理的策略更新
 

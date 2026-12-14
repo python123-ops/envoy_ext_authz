@@ -64,7 +64,7 @@ pub async fn[T] CheckpointServer::apply(
       () => {
         ignore(self.live.replace_if_newer(next, revision=snapshot.revision))
         if self.gate is Some(gate) {
-          gate.refresh(self.current_revision())
+          gate.refresh(snapshot)
         }
       }
     },
@@ -83,8 +83,16 @@ async fn[T, R] with_checkpoint(
   update_queue_timeout_ms? : Int32,
   readiness? : Readiness,
   ready_at_revision? : UInt64,
+  ready_at_identity? : PolicyIdentity,
 ) -> R {
-  if readiness is Some(_) && ready_at_revision is Some(_) {
+  let target : CheckpointRequirement? = match
+    (ready_at_revision, ready_at_identity) {
+    (None, None) => None
+    (Some(minimum), None) => Some(MinimumRevision(minimum))
+    (None, Some(identity)) => Some(ExactIdentity(identity))
+    (Some(_), Some(_)) => raise ConflictingReadinessModes
+  }
+  if readiness is Some(_) && target is Some(_) {
     raise ConflictingReadinessModes
   }
   let store = CheckpointStore::open(
@@ -96,9 +104,9 @@ async fn[T, R] with_checkpoint(
   )
   defer store.close()
   let initial = store.current()
-  let gate : RevisionGate? = ready_at_revision.map(minimum => {
+  let gate : RevisionGate? = target.map(target => {
     health: Readiness::new(),
-    minimum,
+    target,
   })
   let health = match gate {
     Some(g) => Some(g.health)
@@ -106,7 +114,7 @@ async fn[T, R] with_checkpoint(
   }
   let live = start(build(initial.payload), initial.revision, health)
   if gate is Some(g) {
-    g.refresh(live.current_revision())
+    g.refresh(initial)
   }
   run({ server: live.server, live, store, build, gate, })
 }
@@ -120,6 +128,8 @@ async fn[T, R] with_checkpoint(
 /// update_queue_timeout_ms bounds only the wait after compilation.
 /// Use ready_at_revision instead of manual readiness to gate health and
 /// new checks on the installed revision while allowing policy updates.
+/// ready_at_identity requires an exact revision and payload digest, even
+/// after a newer checkpoint is committed. Select only one readiness mode.
 pub async fn[R] with_checkpoint_server(
   directory : String,
   build : (Bytes) -> @authz.Service raise,
@@ -130,6 +140,7 @@ pub async fn[R] with_checkpoint_server(
   update_queue_timeout_ms? : Int32,
   readiness? : Readiness,
   ready_at_revision? : UInt64,
+  ready_at_identity? : PolicyIdentity,
 ) -> R {
   with_checkpoint(
     directory,
@@ -144,6 +155,7 @@ pub async fn[R] with_checkpoint_server(
     update_queue_timeout_ms?,
     readiness?,
     ready_at_revision?,
+    ready_at_identity?,
   )
 }
 
@@ -152,7 +164,7 @@ pub async fn[R] with_checkpoint_server(
 /// shared across all subsequent checkpoint updates.
 /// max_concurrent_updates limits publications independently of check admission.
 /// update_queue_timeout_ms limits writer lock waits, independently of policy_timeout_ms.
-/// ready_at_revision and manual readiness are mutually exclusive.
+/// Select at most one of readiness, ready_at_revision and ready_at_identity.
 /// The optional startup requirement is checked before build and run.
 /// The write policy applies to all calls to apply within this callback.
 pub async fn[R] with_checkpoint_async_server(
@@ -165,6 +177,7 @@ pub async fn[R] with_checkpoint_async_server(
   update_queue_timeout_ms? : Int32,
   readiness? : Readiness,
   ready_at_revision? : UInt64,
+  ready_at_identity? : PolicyIdentity,
   policy_timeout_ms~ : Int32 = default_policy_timeout_ms,
   max_in_flight~ : Int32 = default_max_in_flight,
   shared_capacity? : PolicyCapacity,
@@ -189,5 +202,6 @@ pub async fn[R] with_checkpoint_async_server(
     update_queue_timeout_ms?,
     readiness?,
     ready_at_revision?,
+    ready_at_identity?,
   )
 }

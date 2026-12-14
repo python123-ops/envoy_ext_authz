@@ -33,7 +33,7 @@ pub(all) suberror CheckpointIdentityError {
 }
 
 ///|
-/// A deployment-supplied condition checked once when opening a checkpoint.
+/// A deployment-supplied condition on the revision or exact policy bytes.
 #derive(Eq, Debug)
 pub(all) enum CheckpointRequirement {
   MinimumRevision(UInt64)

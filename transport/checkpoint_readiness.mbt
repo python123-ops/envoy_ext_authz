@@ -5,39 +5,55 @@ pub(all) suberror CheckpointReadinessError {
   ConflictingReadinessModes
   RevisionReadinessDisabled
   ReadyRevisionRegression(UInt64)
+  ReadyIdentityConflict(UInt64)
 }
 
 ///|
 priv struct RevisionGate {
   health : Readiness
-  mut minimum : UInt64
+  mut target : CheckpointRequirement
 }
 
 ///|
 /// A single observation of the committed service and its admission threshold.
+/// When exact_identity is present, its revision and digest must both match.
 pub struct CheckpointReadinessSnapshot {
   installed : UInt64
   minimum : UInt64
+  exact_identity : PolicyIdentity?
   ready : Bool
 }
 
 ///|
-fn RevisionGate::refresh(self : RevisionGate, installed : UInt64) -> Unit {
-  let ready = installed >= self.minimum
+fn RevisionGate::refresh(
+  self : RevisionGate,
+  installed : PolicySnapshot,
+) -> Unit {
+  let ready = match self.target {
+    MinimumRevision(minimum) => installed.revision >= minimum
+    ExactIdentity(expected) =>
+      installed.revision == expected.revision &&
+      installed.identity() == expected
+  }
   if ready != (self.health.state() is Ready) {
     self.health.set_ready(ready)
   }
 }
 
 ///|
-/// Return None when the server was started without ready_at_revision.
+/// Return None when the server has no automatic checkpoint readiness target.
 pub fn[T] CheckpointServer::revision_readiness(
   self : CheckpointServer[T],
 ) -> CheckpointReadinessSnapshot? {
   guard self.gate is Some(gate) else { return None }
+  let (minimum, exact_identity) = match gate.target {
+    MinimumRevision(value) => (value, None)
+    ExactIdentity(expected) => (expected.revision, Some(expected))
+  }
   Some({
     installed: self.current_revision(),
-    minimum: gate.minimum,
+    minimum,
+    exact_identity,
     ready: gate.health.state() is Ready,
   })
 }
@@ -51,9 +67,32 @@ pub fn[T] CheckpointServer::raise_ready_revision(
   minimum : UInt64,
 ) -> Unit raise CheckpointReadinessError {
   guard self.gate is Some(gate) else { raise RevisionReadinessDisabled }
-  guard minimum >= gate.minimum else {
-    raise ReadyRevisionRegression(gate.minimum)
+  guard gate.target is MinimumRevision(current) else {
+    raise ConflictingReadinessModes
   }
-  gate.minimum = minimum
-  gate.refresh(self.current_revision())
+  guard minimum >= current else { raise ReadyRevisionRegression(current) }
+  gate.target = MinimumRevision(minimum)
+  gate.refresh(self.store.current())
+}
+
+///|
+/// Move an exact readiness target to a newer trusted policy. Only an
+/// identical target can be repeated at the same revision. This operation
+/// changes admission for new checks without writing the checkpoint.
+pub fn[T] CheckpointServer::advance_ready_identity(
+  self : CheckpointServer[T],
+  expected : PolicyIdentity,
+) -> Unit raise CheckpointReadinessError {
+  guard self.gate is Some(gate) else { raise RevisionReadinessDisabled }
+  guard gate.target is ExactIdentity(current) else {
+    raise ConflictingReadinessModes
+  }
+  guard expected.revision >= current.revision else {
+    raise ReadyRevisionRegression(current.revision)
+  }
+  if expected.revision == current.revision && expected != current {
+    raise ReadyIdentityConflict(current.revision)
+  }
+  gate.target = ExactIdentity(expected)
+  gate.refresh(self.store.current())
 }
