@@ -1504,6 +1504,32 @@ def verify_checkpoint(args, tmp, upstream, envoy):
         cases.append({"case": label, "revision": str(revision), "payload_sha256": digest})
         return body.rstrip(b"\n")
 
+    def metrics(label, mode, **counts):
+        response, body = fetch_admin_text("/metrics")
+        headers = response.headers
+        if (response.status != 200 or headers.get_content_type() != "text/plain"
+                or headers.get_param("version") != "0.0.4" or headers.get_content_charset() != "utf-8"
+                or headers.get("Cache-Control") != "no-store" or not body.endswith(b"\n")):
+            raise AssertionError(f"{label}: invalid checkpoint metrics response")
+        counter = "envoy_ext_authz_checkpoint_updates_total"
+        gauge = "envoy_ext_authz_checkpoint_updates_in_flight"
+        policy = "envoy_ext_authz_checkpoint_write_policy"
+        outcomes = ("applied", "current", "stale", "conflict", "revision_required", "identity_required",
+                    "revision_mismatch", "identity_mismatch", "read_only", "invalid_candidate",
+                    "store_error", "cancelled")
+        if counts.keys() - set(outcomes):
+            raise AssertionError(f"{label}: unknown expected outcome")
+        expected = [f'{counter}{{outcome="{key}"}} {counts.get(key, 0)}' for key in outcomes]
+        expected.extend([f"{gauge} 0", f'{policy}{{mode="{mode}"}} 1', f"# TYPE {counter} counter",
+                         f"# TYPE {gauge} gauge", f"# TYPE {policy} gauge"])
+        lines = body.decode("ascii").splitlines()
+        if (sorted(line for line in lines if not line.startswith("# HELP ")) != sorted(expected)
+                or any(value in body for value in (b"alice", b"bob", b"acme", b"policy.snapshot"))
+                or re.search(rb"[0-9a-f]{64}", body)):
+            raise AssertionError(f"{label}: unexpected checkpoint series, counts or identifying data")
+        cases.append({"case": label, "write_policy": mode, "updates": counts, "in_flight": 0})
+        return body
+
     def expect_exit(argv, *, success):
         # Keep stdin open: EOF must not be the reason a bad checkpoint exits.
         with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
@@ -1564,6 +1590,12 @@ def verify_checkpoint(args, tmp, upstream, envoy):
         expect_exit(initialize, success=True)
 
         with instance("first", admin_port) as (service, update):
+            initial = metrics("restoring the initial snapshot records no writes", "unconditional")
+            response, _ = fetch_admin_text("/metrics", "POST")
+            if response.status != 405 or response.headers.get("Allow") != "GET":
+                raise AssertionError("checkpoint metrics accepted a non-GET request")
+            if metrics("scraping checkpoint metrics leaves counters unchanged", "unconditional") != initial:
+                raise AssertionError("checkpoint metrics changed without an update")
             ack = update(b"0 acme=alice", b"current 0")
             check("initialized checkpoint has no grants", 403, snapshot_ack=ack)
             ack = update(b"1 acme=alice", b"applied 1")
@@ -1571,6 +1603,7 @@ def verify_checkpoint(args, tmp, upstream, envoy):
             old_grant = active.read_bytes()
             ack = update(b"2 empty", b"applied 2")
             check("checkpointed empty policy revokes its reader", 403, snapshot_ack=ack)
+            metrics("each checkpoint receipt contributes one outcome", "unconditional", applied=2, current=1)
             crash(service)
 
         saved = active.read_bytes()
@@ -1584,6 +1617,7 @@ def verify_checkpoint(args, tmp, upstream, envoy):
             active.write_bytes(saved)
         with instance("after-revocation", admin_port, strict=True,
                       requirement=("--min-revision", "2")) as (service, update):
+            metrics("restart restores the policy with fresh counters", "unconditional")
             identity("restored revocation identifies its exact payload", 2, b"empty")
             cases.append({"case": "restored revocation revision before any update", "revision": read_revision("2")})
             check("revocation survives SIGKILL and refused reinitialization", 403,
@@ -1602,7 +1636,20 @@ def verify_checkpoint(args, tmp, upstream, envoy):
             check("invalid candidate leaves restored revision unchanged", 403, snapshot_ack=ack)
             ack = update(b"if-current 02 3 acme=alice", b"rejected 2")
             check("malformed expected revision preserves revocation", 403, snapshot_ack=ack)
+            metrics("SDK counts compiler errors separately from malformed input lines", "unconditional",
+                    stale=1, current=1, conflict=1, invalid_candidate=1)
+            pending = directory / "policy.pending"
+            pending.mkdir()
+            try:
+                ack = update(b"if-current 2 3 acme=bob", b"rejected 2")
+                check("failed checkpoint write keeps Bob outside the upstream", 403, "bob", snapshot_ack=ack)
+                metrics("failed publication counts once and leaves no writer in flight", "unconditional",
+                        stale=1, current=1, conflict=1, invalid_candidate=1, store_error=1)
+            finally:
+                pending.rmdir()
             ack = update(b"if-current 2 3 acme=bob", b"applied 3")
+            metrics("retry after storage recovery adds only one success", "unconditional",
+                    stale=1, current=1, conflict=1, invalid_candidate=1, store_error=1, applied=1)
             crash(service)
 
         other_store = tmp / "other-checkpoint"
@@ -1692,6 +1739,10 @@ def verify_checkpoint(args, tmp, upstream, envoy):
                 raise AssertionError("rejected revision writes changed the checkpoint")
             ack = update(b"if-current 3 4 empty", b"applied 4")
             check("versioned revocation succeeds under revision policy", 403, snapshot_ack=ack)
+            ack = update(b"if-current 3 5 acme=alice", b"base-mismatch 4")
+            check("stale publication cannot reverse a versioned revocation", 403, snapshot_ack=ack)
+            metrics("revision mode distinguishes absent and outdated bases", "revision",
+                    revision_required=1, conflict=1, applied=1, revision_mismatch=1)
             crash(service)
 
         revoked = other_active.read_bytes()
@@ -1711,6 +1762,8 @@ def verify_checkpoint(args, tmp, upstream, envoy):
             check("exact base grants only the new subject", 200, "bob", snapshot_ack=ack)
             ack = update(b"if-identity " + current + b" 6 acme=alice", b"identity-mismatch 5")
             check("consumed identity cannot transfer the new grant", 403, snapshot_ack=ack)
+            metrics("identity mode counts accepted and rejected writes", "identity",
+                    identity_required=2, identity_mismatch=2, applied=1)
             crash(service)
 
         frozen = other_active.read_bytes()
@@ -1723,6 +1776,7 @@ def verify_checkpoint(args, tmp, upstream, envoy):
                 check(f"read-only replica refuses {label} updates", 403, snapshot_ack=ack)
             check("read-only replica continues serving the installed subject", 200, "bob",
                   revision=read_revision("5"))
+            metrics("read-only mode counts every refused update once", "read_only", read_only=3)
             if other_active.read_bytes() != frozen or (other_store / "policy.pending").exists():
                 raise AssertionError("read-only update staged or changed checkpoint bytes")
             service.stdin.close()

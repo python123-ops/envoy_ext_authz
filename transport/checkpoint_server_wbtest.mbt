@@ -162,15 +162,24 @@ async test "a failed durable update keeps serving the installed policy and can b
         _ => true
       }
       assert_true(failed_write)
+      let failed = live.update_metrics()
+      assert_eq(failed.invalid_candidate, 2UL)
+      assert_eq(failed.store_error, 1UL)
+      assert_eq(failed.applied, 0UL)
+      assert_eq(failed.in_flight, 0UL)
       assert_eq(live.current_revision(), 10UL)
       assert_eq(channel.unary(check_path, request).one(), versioned_deny_reply)
       @fs.rmdir(pending)
       assert_true(live.apply(next) is Applied)
+      assert_eq(live.update_metrics().applied, 1UL)
+      assert_eq(failed.applied, 0UL)
       assert_eq(channel.unary(check_path, request).one(), versioned_allow_reply)
     })
   })
   with_checkpoint_async_server(directory, build, live => {
     assert_eq(live.current_revision(), 11UL)
+    assert_eq(live.update_metrics().applied, 0UL)
+    assert_eq(live.update_metrics().store_error, 0UL)
     assert_true(live.apply({ revision: 10UL, payload: b"deny", }) is Stale)
     with_async_channel(live.server, (channel, _) => {
       assert_eq(

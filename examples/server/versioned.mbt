@@ -69,6 +69,7 @@ async fn run_versioned_listener(
   revision : () -> UInt64,
   tasks : Array[async () -> Unit],
   identity? : () -> @transport.PolicyIdentity,
+  metrics? : () -> @transport.CheckpointMetricsSnapshot,
 ) -> Unit {
   if port is Some(p) {
     tasks.push(() => {
@@ -81,7 +82,10 @@ async fn run_versioned_listener(
           installed.revision.to_string() + " " + installed.payload_sha256 + "\n"
         }
       }
-      serve_text_endpoint(p, routes, "text/plain; charset=utf-8")
+      if metrics is Some(snapshot) {
+        routes["/metrics"] = () => snapshot().prometheus_text()
+      }
+      serve_text_endpoint(p, routes)
     })
   }
   @async.any(tasks)

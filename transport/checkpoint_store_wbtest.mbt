@@ -370,6 +370,7 @@ async test "queued cancellation skips publication and callbacks observe only a c
         allow_failure=true,
       )
       queued.acquire()
+      assert_eq(store.update_metrics().in_flight, 1UL)
       writer.cancel()
       store.mutex.release()
     })
@@ -382,5 +383,12 @@ async test "queued cancellation skips publication and callbacks observe only a c
       store.commit_if_newer({ ..next, revision: 0UL, }, on_commit) is Stale,
     )
     assert_eq(called, [3UL])
+    let metrics = store.update_metrics()
+    assert_eq(metrics.in_flight, 0UL)
+    assert_eq(metrics.cancelled, 1UL)
+    assert_eq(metrics.applied, 1UL)
+    assert_eq(metrics.current, 1UL)
+    assert_eq(metrics.stale, 1UL)
+    assert_eq(metrics.store_error, 0UL)
   })
 }

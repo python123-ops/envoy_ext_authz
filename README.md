@@ -17,7 +17,7 @@ python3 verification/run.py --demo --output _build/tenant-demo.json
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.47` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.47 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.47` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.48` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.48 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.48` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -652,6 +652,20 @@ moon run examples/server --target native -- reload-checkpoint order-checkpoint 1
 调用 `save_if_newer` 或 `apply` 时，用 `expected_revision` 或 `expected_identity` 传入生成候选策略时采用的基准。缺少必要基准或禁止写入时，SDK 分别抛出 `MissingBaseRevision`、`MissingBaseIdentity` 或 `ReadOnlyCheckpoint`。服务在编译前拒绝这些请求，在写锁内核对基准值。两种要求基准的模式都会拒绝同版本不同原文的更新，即使调用者省略了 `reject_conflicts`。
 
 命令行参数按 `[查询端口] [--strict-revisions] [--write-policy 模式] [启动校验条件]` 排列。启动校验核对磁盘快照，写入规则约束运行期间的更新。发布通道仍需限制访问，读取摘要的权限与发布权限应分开管理。[写入规则与重启联调结果](verification/checkpoint-write-policy-results.json)
+
+### 查看副本的写入模式和更新结果
+
+给 `reload-checkpoint` 指定查询端口后，执行 `curl -fsS http://127.0.0.1:19006/metrics`。例如，部署时要求核对完整基准，采集结果中应出现 `envoy_ext_authz_checkpoint_write_policy{mode="identity"} 1`。即使还没有发布过更新，也能核对该副本的写入模式。
+
+| 指标 | 含义 |
+|---|---|
+| `envoy_ext_authz_checkpoint_write_policy` | 当前模式的值为 1。`mode` 取 `unconditional`、`revision`、`identity` 或 `read_only`，表示实例的 `write_policy`。单次调用的冲突检测选项另行生效。 |
+| `envoy_ext_authz_checkpoint_updates_in_flight` | 正在等待或持有写锁的更新数。 |
+| `envoy_ext_authz_checkpoint_updates_total` | 按 `outcome` 累计已结束的更新，每次调用只记一个结果。 |
+
+计数器区分成功提交 `applied`、重复版本 `current`、过期版本 `stale` 和版本冲突 `conflict`。缺少基准会计入 `revision_required` 或 `identity_required`，基准不符会计入 `revision_mismatch` 或 `identity_mismatch`。其余结果为只读拒绝 `read_only`、候选过大或编译失败 `invalid_candidate`、存储失败 `store_error` 和任务取消 `cancelled`。
+
+业务代码可以调用 `live.update_metrics()` 或 `store.update_metrics()` 获取快照，再用 `prometheus_text()` 导出。统计范围是当前实例的 `apply` 和 `save_if_newer` 调用。重新打开检查点后计数归零。启动恢复、指标查询和示例在调用 SDK 前拒绝的格式错误指令均不计入。指标不包含用户、策略原文、摘要、文件路径或版本号。核对发布内容仍用 `/checkpoint-identity`。[检查点指标与写入故障联调结果](verification/checkpoint-metrics-results.json)
 
 ## 用 Prometheus 观察鉴权结果
 

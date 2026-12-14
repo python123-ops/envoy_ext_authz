@@ -113,6 +113,7 @@ async fn serve_checkpoint_orders(
           },
         ],
         identity=() => live.current_identity(),
+        metrics=() => live.update_metrics(),
       )
     },
     requirement?,

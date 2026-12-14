@@ -71,6 +71,7 @@ pub(all) suberror CheckpointWriteError {
 /// An exclusive, process-restart checkpoint in a trusted local directory.
 pub struct CheckpointStore {
   priv write_policy : CheckpointWritePolicy
+  priv mut metrics : CheckpointMetricsSnapshot
   priv snapshot_path : String
   priv pending_path : String
   priv lock_file : @fs.File
@@ -193,6 +194,7 @@ async fn acquire_checkpoint_store(
   }
   let store = {
     write_policy,
+    metrics: CheckpointMetricsSnapshot::new(write_policy),
     snapshot_path,
     pending_path,
     lock_file,
@@ -287,6 +289,54 @@ async fn CheckpointStore::commit_if_newer(
   reject_conflicts~ : Bool = false,
   expected_revision? : UInt64,
   expected_identity? : PolicyIdentity,
+  on_commit : () -> Unit,
+) -> PolicyUpdate {
+  self.metrics = { ..self.metrics, in_flight: self.metrics.in_flight + 1UL, }
+  // Cancellation skips catch, including while queued on the mutex.
+  let mut cancelled = true
+  defer {
+    let s = self.metrics
+    self.metrics = {
+      ..s,
+      in_flight: s.in_flight - 1UL,
+      cancelled: if cancelled {
+        s.cancelled + 1UL
+      } else {
+        s.cancelled
+      },
+    }
+  }
+  let attempt = Ok(
+    self.try_commit(
+      next, reject_conflicts, expected_revision, expected_identity, on_commit,
+    ),
+  ) catch {
+    err => Err(err)
+  }
+  cancelled = false
+  let result = match attempt {
+    Err(err) => {
+      self.record_update_error(err)
+      raise err
+    }
+    Ok(update) => update
+  }
+  let s = self.metrics
+  self.metrics = match result {
+    Applied => { ..s, applied: s.applied + 1UL, }
+    AlreadyCurrent => { ..s, current: s.current + 1UL, }
+    Stale => { ..s, stale: s.stale + 1UL, }
+  }
+  result
+}
+
+///|
+async fn CheckpointStore::try_commit(
+  self : CheckpointStore,
+  next : PolicySnapshot,
+  reject_conflicts : Bool,
+  expected_revision : UInt64?,
+  expected_identity : PolicyIdentity?,
   on_commit : () -> Unit,
 ) -> PolicyUpdate {
   self.mutex.acquire()

@@ -37,11 +37,28 @@ pub async fn[T] CheckpointServer::apply(
   expected_revision? : UInt64,
   expected_identity? : PolicyIdentity,
 ) -> PolicyUpdate {
-  self.store.check_write_policy(expected_revision, expected_identity)
-  guard snapshot.payload.length() <= checkpoint_max_payload_bytes else {
-    raise CheckpointStoreError::InvalidSnapshotSize
+  let allowed = Ok(
+    self.store.check_write_policy(expected_revision, expected_identity),
+  ) catch {
+    err => Err(err)
   }
-  let next = (self.build)(snapshot.payload)
+  if allowed is Err(err) {
+    self.store.record_update_error(err)
+    raise err
+  }
+  let next = {
+    errdefer {
+      let s = self.store.metrics
+      self.store.metrics = {
+        ..s,
+        invalid_candidate: s.invalid_candidate + 1UL,
+      }
+    }
+    guard snapshot.payload.length() <= checkpoint_max_payload_bytes else {
+      raise CheckpointStoreError::InvalidSnapshotSize
+    }
+    (self.build)(snapshot.payload)
+  }
   // Switch the compiled service under the same writer lock as the file commit.
   self.store.commit_if_newer(
     snapshot,

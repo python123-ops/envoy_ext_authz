@@ -85,6 +85,24 @@ pub(all) suberror MutualTlsError {
 }
 
 // Types and methods
+pub struct CheckpointMetricsSnapshot {
+  write_policy : CheckpointWritePolicy
+  in_flight : UInt64
+  applied : UInt64
+  current : UInt64
+  stale : UInt64
+  conflict : UInt64
+  revision_required : UInt64
+  identity_required : UInt64
+  revision_mismatch : UInt64
+  identity_mismatch : UInt64
+  read_only : UInt64
+  invalid_candidate : UInt64
+  store_error : UInt64
+  cancelled : UInt64
+}
+pub fn CheckpointMetricsSnapshot::prometheus_text(Self) -> String
+
 #derive(Eq, @debug.Debug)
 pub(all) enum CheckpointRequirement {
   MinimumRevision(UInt64)
@@ -98,6 +116,7 @@ pub struct CheckpointServer[T] {
 pub async fn[T] CheckpointServer::apply(Self[T], PolicySnapshot, reject_conflicts? : Bool, expected_revision? : UInt64, expected_identity? : PolicyIdentity) -> PolicyUpdate
 pub fn[T] CheckpointServer::current_identity(Self[T]) -> PolicyIdentity
 pub fn[T] CheckpointServer::current_revision(Self[T]) -> UInt64
+pub fn[T] CheckpointServer::update_metrics(Self[T]) -> CheckpointMetricsSnapshot
 
 pub struct CheckpointStore {
   // private fields
@@ -107,6 +126,7 @@ pub fn CheckpointStore::current(Self) -> PolicySnapshot
 pub async fn CheckpointStore::initialize(String, PolicySnapshot, write_policy? : CheckpointWritePolicy) -> Self
 pub async fn CheckpointStore::open(String, requirement? : CheckpointRequirement, write_policy? : CheckpointWritePolicy) -> Self
 pub async fn CheckpointStore::save_if_newer(Self, PolicySnapshot, reject_conflicts? : Bool, expected_revision? : UInt64, expected_identity? : PolicyIdentity) -> PolicyUpdate
+pub fn CheckpointStore::update_metrics(Self) -> CheckpointMetricsSnapshot
 
 #derive(Eq, @debug.Debug)
 pub(all) enum CheckpointWritePolicy {

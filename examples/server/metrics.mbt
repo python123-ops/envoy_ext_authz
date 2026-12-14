@@ -1,17 +1,12 @@
 ///|
 async fn serve_metrics(render : () -> String, port~ : Int32 = 19006) -> Unit {
-  serve_text_endpoint(
-    port,
-    { "/metrics": render },
-    "text/plain; version=0.0.4; charset=utf-8",
-  )
+  serve_text_endpoint(port, { "/metrics": render })
 }
 
 ///|
 async fn serve_text_endpoint(
   port : Int32,
   routes : Map[String, () -> String],
-  content_type : String,
 ) -> Unit {
   let server = @http.Server(@socket.Addr::parse("127.0.0.1:\{port}"))
   defer server.close()
@@ -25,6 +20,11 @@ async fn serve_text_endpoint(
         "Allow": "GET",
       })
     } else {
+      let content_type = if req.path == "/metrics" {
+        "text/plain; version=0.0.4; charset=utf-8"
+      } else {
+        "text/plain; charset=utf-8"
+      }
       conn.send_response(200, "OK", extra_headers={
         "Content-Type": content_type,
         "Cache-Control": "no-store",
