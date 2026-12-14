@@ -134,50 +134,65 @@ async test "a failed durable update keeps serving the installed policy and can b
     @authz.AsyncService::new(_ => decision, allowed_headers=[], identity_headers=[])
   }
   let next : PolicySnapshot = { revision: 11UL, payload: b"allow", }
-  with_checkpoint_async_server(directory, build, live => {
-    with_async_channel(live.server, (channel, _) => {
-      let request = request_prefix + b"a"
-      let too_big = { ..next, payload: Bytes::make(65537, b'x'), }
-      let oversized = try {
-        ignore(live.apply(too_big))
-        false
-      } catch {
-        _ => true
-      }
-      assert_true(oversized)
-      assert_eq(build_calls, 1)
-      let malformed = try {
-        ignore(live.apply({ ..next, payload: b"broken", }))
-        false
-      } catch {
-        _ => true
-      }
-      assert_true(malformed)
-      let pending = directory + "/policy.pending"
-      @fs.mkdir(pending)
-      let failed_write = try {
-        ignore(live.apply(next))
-        false
-      } catch {
-        _ => true
-      }
-      assert_true(failed_write)
-      let failed = live.update_metrics()
-      assert_eq(failed.invalid_candidate, 2UL)
-      assert_eq(failed.store_error, 1UL)
-      assert_eq(failed.applied, 0UL)
-      assert_eq(failed.in_flight, 0UL)
-      assert_eq(live.current_revision(), 10UL)
-      assert_eq(channel.unary(check_path, request).one(), versioned_deny_reply)
-      @fs.rmdir(pending)
-      assert_true(live.apply(next) is Applied)
-      assert_eq(live.update_metrics().applied, 1UL)
-      assert_eq(failed.applied, 0UL)
-      assert_eq(channel.unary(check_path, request).one(), versioned_allow_reply)
-    })
-  })
+  with_checkpoint_async_server(
+    directory,
+    build,
+    live => {
+      with_async_channel(live.server, (channel, _) => {
+        let request = request_prefix + b"a"
+        let too_big = { ..next, payload: Bytes::make(65537, b'x'), }
+        let oversized = try {
+          ignore(live.apply(too_big))
+          false
+        } catch {
+          _ => true
+        }
+        assert_true(oversized)
+        assert_eq(build_calls, 1)
+        let malformed = try {
+          ignore(live.apply({ ..next, payload: b"broken", }))
+          false
+        } catch {
+          _ => true
+        }
+        assert_true(malformed)
+        let pending = directory + "/policy.pending"
+        @fs.mkdir(pending)
+        let failed_write = try {
+          ignore(live.apply(next))
+          false
+        } catch {
+          _ => true
+        }
+        assert_true(failed_write)
+        let failed = live.update_metrics()
+        assert_eq(failed.invalid_candidate, 2UL)
+        assert_eq(failed.store_error, 1UL)
+        assert_eq(failed.applied, 0UL)
+        assert_eq(failed.in_flight, 0UL)
+        assert_eq(live.current_revision(), 10UL)
+        assert_eq(
+          channel.unary(check_path, request).one(),
+          versioned_deny_reply,
+        )
+        @fs.rmdir(pending)
+        assert_true(live.apply(next) is Applied)
+        assert_eq(live.update_metrics().applied, 1UL)
+        assert_eq(live.update_metrics().peak_in_flight, 1UL)
+        assert_true(live.update_metrics().max_concurrent_updates is Some(1))
+        assert_eq(failed.applied, 0UL)
+        assert_eq(
+          channel.unary(check_path, request).one(),
+          versioned_allow_reply,
+        )
+      })
+    },
+    max_concurrent_updates=1,
+  )
   with_checkpoint_async_server(directory, build, live => {
     assert_eq(live.current_revision(), 11UL)
+    assert_true(live.update_metrics().max_concurrent_updates is None)
+    assert_eq(live.update_metrics().peak_in_flight, 0UL)
     assert_eq(live.update_metrics().applied, 0UL)
     assert_eq(live.update_metrics().store_error, 0UL)
     assert_true(live.apply({ revision: 10UL, payload: b"deny", }) is Stale)

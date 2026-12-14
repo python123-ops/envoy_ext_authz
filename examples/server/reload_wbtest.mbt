@@ -80,10 +80,33 @@ test "write policy composes with the startup requirement and strict revisions" {
 }
 
 ///|
+test "checkpoint update limits compose with publication and recovery options" {
+  let options = checkpoint_options([
+    "19006", "--strict-revisions", "--write-policy", "identity", "--max-updates",
+    "2", "--min-revision", "4",
+  ])
+  assert_true(options.max_concurrent_updates is Some(2))
+  assert_true(options.write_policy is RequireBaseIdentity)
+  assert_true(options.requirement is Some(MinimumRevision(4UL)))
+  assert_true(checkpoint_options([]).max_concurrent_updates is None)
+  assert_true(
+    checkpoint_options(["--max-updates", "2147483647"]).max_concurrent_updates
+    is Some(2147483647),
+  )
+}
+
+///|
 test "invalid or ambiguous checkpoint requirements never fall back to unguarded startup" {
   let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   for
     args in [
+      ["--max-updates"],
+      ["--max-updates", "0"],
+      ["--max-updates", "-1"],
+      ["--max-updates", "01"],
+      ["--max-updates", "+1"],
+      ["--max-updates", "2147483648"],
+      ["--max-updates", "1", "--max-updates", "3"],
       ["--write-policy"],
       ["--write-policy", ""],
       ["--write-policy", "unknown"],

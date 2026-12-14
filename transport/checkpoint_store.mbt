@@ -68,9 +68,19 @@ pub(all) suberror CheckpointWriteError {
 }
 
 ///|
+/// A configured limit must be positive. Saturation rejects an update before
+/// building its service or waiting for disk access.
+#derive(Debug)
+pub(all) suberror CheckpointUpdateLimitError {
+  InvalidUpdateLimit(Int32)
+  UpdateLimitReached(Int32)
+}
+
+///|
 /// An exclusive, process-restart checkpoint in a trusted local directory.
 pub struct CheckpointStore {
   priv write_policy : CheckpointWritePolicy
+  priv max_concurrent_updates : Int32?
   priv mut metrics : CheckpointMetricsSnapshot
   priv snapshot_path : String
   priv pending_path : String
@@ -147,7 +157,11 @@ async fn acquire_checkpoint_store(
   initial : PolicySnapshot?,
   write_policy~ : CheckpointWritePolicy,
   requirement? : CheckpointRequirement,
+  max_concurrent_updates? : Int32,
 ) -> CheckpointStore {
+  if max_concurrent_updates is Some(limit) && limit <= 0 {
+    raise InvalidUpdateLimit(limit)
+  }
   guard !directory.is_empty() &&
     !directory.contains("\u0000") &&
     @fs.kind(directory, follow_symlink=false) is Directory else {
@@ -194,7 +208,10 @@ async fn acquire_checkpoint_store(
   }
   let store = {
     write_policy,
-    metrics: CheckpointMetricsSnapshot::new(write_policy),
+    max_concurrent_updates,
+    metrics: CheckpointMetricsSnapshot::new(
+      write_policy, max_concurrent_updates,
+    ),
     snapshot_path,
     pending_path,
     lock_file,
@@ -210,13 +227,20 @@ async fn acquire_checkpoint_store(
 /// Initialize a new checkpoint in an existing directory, holding the writer
 /// lock until close. An existing snapshot always causes initialization to fail.
 /// The write policy applies to subsequent saves on the returned handle.
+/// Set max_concurrent_updates to bound active and queued saves together.
 pub async fn CheckpointStore::initialize(
   directory : String,
   initial : PolicySnapshot,
   write_policy~ : CheckpointWritePolicy = AllowUnconditional,
+  max_concurrent_updates? : Int32,
 ) -> CheckpointStore {
   @async.protect_from_cancel(() => {
-    acquire_checkpoint_store(directory, Some(initial), write_policy~)
+    acquire_checkpoint_store(
+      directory,
+      Some(initial),
+      write_policy~,
+      max_concurrent_updates?,
+    )
   })
 }
 
@@ -225,13 +249,21 @@ pub async fn CheckpointStore::initialize(
 /// Supply a trusted requirement from outside the checkpoint directory to
 /// reject an outdated or unexpected snapshot before releasing it to callers.
 /// Set write_policy on every open. It is independent of the saved policy bytes.
+/// The optional positive update limit applies only to this handle.
 pub async fn CheckpointStore::open(
   directory : String,
   requirement? : CheckpointRequirement,
   write_policy~ : CheckpointWritePolicy = AllowUnconditional,
+  max_concurrent_updates? : Int32,
 ) -> CheckpointStore {
   @async.protect_from_cancel(() => {
-    acquire_checkpoint_store(directory, None, write_policy~, requirement?)
+    acquire_checkpoint_store(
+      directory,
+      None,
+      write_policy~,
+      requirement?,
+      max_concurrent_updates?,
+    )
   })
 }
 
@@ -278,7 +310,7 @@ pub async fn CheckpointStore::save_if_newer(
     reject_conflicts~,
     expected_revision?,
     expected_identity?,
-    () => (),
+    () => () => (),
   )
 }
 
@@ -289,11 +321,18 @@ async fn CheckpointStore::commit_if_newer(
   reject_conflicts~ : Bool = false,
   expected_revision? : UInt64,
   expected_identity? : PolicyIdentity,
-  on_commit : () -> Unit,
+  prepare : () -> (() -> Unit) raise,
 ) -> PolicyUpdate {
-  self.metrics = { ..self.metrics, in_flight: self.metrics.in_flight + 1UL, }
+  // Reserve synchronously, before retaining a compiled candidate or queuing.
+  let admitted = Ok(self.reserve_update(expected_revision, expected_identity)) catch {
+    err => Err(err)
+  }
+  if admitted is Err(err) {
+    self.record_update_error(err)
+    raise err
+  }
   // Cancellation skips catch, including while queued on the mutex.
-  let mut cancelled = true
+  let mut cancelled = false
   defer {
     let s = self.metrics
     self.metrics = {
@@ -306,6 +345,14 @@ async fn CheckpointStore::commit_if_newer(
       },
     }
   }
+  let on_commit = {
+    errdefer {
+      let s = self.metrics
+      self.metrics = { ..s, invalid_candidate: s.invalid_candidate + 1UL, }
+    }
+    prepare()
+  }
+  cancelled = true
   let attempt = Ok(
     self.try_commit(
       next, reject_conflicts, expected_revision, expected_identity, on_commit,
@@ -331,6 +378,31 @@ async fn CheckpointStore::commit_if_newer(
 }
 
 ///|
+fn CheckpointStore::reserve_update(
+  self : CheckpointStore,
+  expected_revision : UInt64?,
+  expected_identity : PolicyIdentity?,
+) -> Unit raise {
+  guard !self.closed else { raise StoreClosed }
+  self.check_write_policy(expected_revision, expected_identity)
+  let s = self.metrics
+  if self.max_concurrent_updates is Some(limit) &&
+    s.in_flight >= limit.to_uint64() {
+    raise UpdateLimitReached(limit)
+  }
+  let active = s.in_flight + 1UL
+  self.metrics = {
+    ..s,
+    in_flight: active,
+    peak_in_flight: if active > s.peak_in_flight {
+      active
+    } else {
+      s.peak_in_flight
+    },
+  }
+}
+
+///|
 async fn CheckpointStore::try_commit(
   self : CheckpointStore,
   next : PolicySnapshot,
@@ -347,7 +419,6 @@ async fn CheckpointStore::try_commit(
     @async.pause()
   }
   guard !self.closed else { raise StoreClosed }
-  self.check_write_policy(expected_revision, expected_identity)
   if expected_revision is Some(expected) && expected != self.snapshot.revision {
     raise BaseRevisionMismatch(expected, self.snapshot.revision)
   }

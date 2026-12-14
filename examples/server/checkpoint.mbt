@@ -3,6 +3,7 @@ priv struct CheckpointOptions {
   port : Int32?
   reject_conflicts : Bool
   write_policy : @transport.CheckpointWritePolicy
+  max_concurrent_updates : Int32?
   requirement : @transport.CheckpointRequirement?
 }
 
@@ -24,22 +25,35 @@ fn checkpoint_options(args : ArrayView[String]) -> CheckpointOptions raise {
     }
     _ => (args, None)
   }
+  let (policy_args, max_concurrent_updates) = match remaining {
+    [.. rest, "--max-updates", value] => {
+      guard value.length() > 0 && value.length() <= 10 else {
+        fail("Expected a positive decimal update limit")
+      }
+      let limit = @string.parse_int(value, radix=10)
+      guard limit > 0 && limit.to_string() == value else {
+        fail("Expected a positive decimal update limit")
+      }
+      (rest, Some(limit))
+    }
+    _ => (remaining, None)
+  }
   let (prefix, write_policy) : (
     ArrayView[String],
     @transport.CheckpointWritePolicy,
-  ) = match remaining {
+  ) = match policy_args {
     [.. rest, "--write-policy", "revision"] => (rest, RequireBaseRevision)
     [.. rest, "--write-policy", "identity"] => (rest, RequireBaseIdentity)
     [.. rest, "--write-policy", "read-only"] => (rest, ReadOnly)
     [.., "--write-policy", _] =>
       fail("Expected revision, identity or read-only")
-    _ => (remaining, AllowUnconditional)
+    _ => (policy_args, AllowUnconditional)
   }
   let (port, reject_conflicts) = match prefix {
     [.. ports, "--strict-revisions"] => (revision_port_arg(ports), true)
     _ => (revision_port_arg(prefix), false)
   }
-  { port, reject_conflicts, write_policy, requirement, }
+  { port, reject_conflicts, write_policy, max_concurrent_updates, requirement, }
 }
 
 ///|
@@ -83,7 +97,13 @@ async fn serve_checkpoint_orders(
   directory : String,
   options : CheckpointOptions,
 ) -> Unit {
-  let { port, reject_conflicts, write_policy, requirement, } = options
+  let {
+    port,
+    reject_conflicts,
+    write_policy,
+    max_concurrent_updates,
+    requirement,
+  } = options
   @transport.with_checkpoint_server(
     directory,
     bytes => compile_reader_service(bytes[:]),
@@ -98,6 +118,7 @@ async fn serve_checkpoint_orders(
               let result = update_reply(
                 apply_checkpoint_line(live, line, reject_conflicts~),
               ) catch {
+                @transport.UpdateLimitReached(_) => "overloaded"
                 @transport.MissingBaseRevision => "revision-required"
                 @transport.MissingBaseIdentity => "identity-required"
                 @transport.ReadOnlyCheckpoint => "read-only"
@@ -118,5 +139,6 @@ async fn serve_checkpoint_orders(
     },
     requirement?,
     write_policy~,
+    max_concurrent_updates?,
   )
 }

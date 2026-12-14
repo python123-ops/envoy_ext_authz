@@ -351,21 +351,24 @@ async test "strict concurrent writers at one revision agree on a single committe
 ///|
 async test "queued cancellation skips publication and callbacks observe only a committed revision" {
   with_checkpoint_directory(dir => {
-    let store = CheckpointStore::initialize(dir, {
-      revision: 2UL,
-      payload: b"old",
-    })
+    let store = CheckpointStore::initialize(
+      dir,
+      { revision: 2UL, payload: b"old", },
+      max_concurrent_updates=1,
+    )
     defer store.close()
     let next : PolicySnapshot = { revision: 3UL, payload: b"new", }
     let called : Array[UInt64] = []
-    let on_commit = () => called.push(store.current().revision)
+    let prepare : () -> (() -> Unit) raise = () => {
+      () => called.push(store.current().revision)
+    }
     let queued = @async.Semaphore(1, initial_value=0)
     store.mutex.acquire()
     @async.with_task_group(group => {
       let writer = group.spawn(
         () => {
           queued.release()
-          store.commit_if_newer(next, on_commit)
+          store.commit_if_newer(next, prepare)
         },
         allow_failure=true,
       )
@@ -377,15 +380,17 @@ async test "queued cancellation skips publication and callbacks observe only a c
     assert_eq(store.current().revision, 2UL)
     assert_true(called.is_empty())
     assert_eq(read_committed_checkpoint(dir + "/policy.snapshot").revision, 2UL)
-    assert_true(store.commit_if_newer(next, on_commit) is Applied)
-    assert_true(store.commit_if_newer(next, on_commit) is AlreadyCurrent)
+    assert_true(store.commit_if_newer(next, prepare) is Applied)
+    assert_true(store.commit_if_newer(next, prepare) is AlreadyCurrent)
     assert_true(
-      store.commit_if_newer({ ..next, revision: 0UL, }, on_commit) is Stale,
+      store.commit_if_newer({ ..next, revision: 0UL, }, prepare) is Stale,
     )
     assert_eq(called, [3UL])
     let metrics = store.update_metrics()
     assert_eq(metrics.in_flight, 0UL)
     assert_eq(metrics.cancelled, 1UL)
+    assert_eq(metrics.peak_in_flight, 1UL)
+    assert_eq(metrics.overloaded, 0UL)
     assert_eq(metrics.applied, 1UL)
     assert_eq(metrics.current, 1UL)
     assert_eq(metrics.stale, 1UL)

@@ -29,7 +29,8 @@ pub fn[T] CheckpointServer::current_identity(
 /// with different payload bytes, including after checkpoint recovery.
 /// Supply expected_revision to publish only against that installed base.
 /// expected_identity also verifies the SHA-256 digest of the installed payload.
-/// Read-only handles and missing required bases are rejected before compilation.
+/// Read-only handles, missing required bases and exhausted update capacity
+/// are rejected before compilation.
 pub async fn[T] CheckpointServer::apply(
   self : CheckpointServer[T],
   snapshot : PolicySnapshot,
@@ -37,35 +38,19 @@ pub async fn[T] CheckpointServer::apply(
   expected_revision? : UInt64,
   expected_identity? : PolicyIdentity,
 ) -> PolicyUpdate {
-  let allowed = Ok(
-    self.store.check_write_policy(expected_revision, expected_identity),
-  ) catch {
-    err => Err(err)
-  }
-  if allowed is Err(err) {
-    self.store.record_update_error(err)
-    raise err
-  }
-  let next = {
-    errdefer {
-      let s = self.store.metrics
-      self.store.metrics = {
-        ..s,
-        invalid_candidate: s.invalid_candidate + 1UL,
-      }
-    }
-    guard snapshot.payload.length() <= checkpoint_max_payload_bytes else {
-      raise CheckpointStoreError::InvalidSnapshotSize
-    }
-    (self.build)(snapshot.payload)
-  }
-  // Switch the compiled service under the same writer lock as the file commit.
   self.store.commit_if_newer(
     snapshot,
     reject_conflicts~,
     expected_revision?,
     expected_identity?,
-    () => ignore(self.live.replace_if_newer(next, revision=snapshot.revision)),
+    () => {
+      guard snapshot.payload.length() <= checkpoint_max_payload_bytes else {
+        raise CheckpointStoreError::InvalidSnapshotSize
+      }
+      let next = (self.build)(snapshot.payload)
+      // Install only after the file commit, under the same writer lock.
+      () => ignore(self.live.replace_if_newer(next, revision=snapshot.revision))
+    },
   )
 }
 
@@ -77,8 +62,14 @@ async fn[T, R] with_checkpoint(
   run : async (CheckpointServer[T]) -> R,
   requirement? : CheckpointRequirement,
   write_policy~ : CheckpointWritePolicy,
+  max_concurrent_updates? : Int32,
 ) -> R {
-  let store = CheckpointStore::open(directory, requirement?, write_policy~)
+  let store = CheckpointStore::open(
+    directory,
+    requirement?,
+    write_policy~,
+    max_concurrent_updates?,
+  )
   defer store.close()
   let initial = store.current()
   let live = start(build(initial.payload), initial.revision)
@@ -90,12 +81,14 @@ async fn[T, R] with_checkpoint(
 /// The optional startup requirement is checked before build and run.
 /// The write policy applies to all calls to apply within this callback.
 /// Run the listener and update tasks within the callback's lifetime.
+/// max_concurrent_updates includes compiling, queued and committing updates.
 pub async fn[R] with_checkpoint_server(
   directory : String,
   build : (Bytes) -> @authz.Service raise,
   run : async (CheckpointServer[@authz.Service]) -> R,
   requirement? : CheckpointRequirement,
   write_policy~ : CheckpointWritePolicy = AllowUnconditional,
+  max_concurrent_updates? : Int32,
   readiness? : Readiness,
 ) -> R {
   with_checkpoint(
@@ -105,12 +98,14 @@ pub async fn[R] with_checkpoint_server(
     run,
     requirement?,
     write_policy~,
+    max_concurrent_updates?,
   )
 }
 
 ///|
 /// Restore an asynchronous authorization service and keep admission limits
 /// shared across all subsequent checkpoint updates.
+/// max_concurrent_updates limits publications independently of check admission.
 /// The optional startup requirement is checked before build and run.
 /// The write policy applies to all calls to apply within this callback.
 pub async fn[R] with_checkpoint_async_server(
@@ -119,6 +114,7 @@ pub async fn[R] with_checkpoint_async_server(
   run : async (CheckpointServer[@authz.AsyncService]) -> R,
   requirement? : CheckpointRequirement,
   write_policy~ : CheckpointWritePolicy = AllowUnconditional,
+  max_concurrent_updates? : Int32,
   readiness? : Readiness,
   policy_timeout_ms~ : Int32 = default_policy_timeout_ms,
   max_in_flight~ : Int32 = default_max_in_flight,
@@ -140,5 +136,6 @@ pub async fn[R] with_checkpoint_async_server(
     run,
     requirement?,
     write_policy~,
+    max_concurrent_updates?,
   )
 }

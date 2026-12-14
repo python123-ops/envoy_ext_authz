@@ -2,7 +2,10 @@
 /// Immutable update counters for one checkpoint handle. Reopening starts at zero.
 pub struct CheckpointMetricsSnapshot {
   write_policy : CheckpointWritePolicy
+  max_concurrent_updates : Int32?
   in_flight : UInt64
+  peak_in_flight : UInt64
+  overloaded : UInt64
   applied : UInt64
   current : UInt64
   stale : UInt64
@@ -20,10 +23,14 @@ pub struct CheckpointMetricsSnapshot {
 ///|
 fn CheckpointMetricsSnapshot::new(
   write_policy : CheckpointWritePolicy,
+  max_concurrent_updates : Int32?,
 ) -> CheckpointMetricsSnapshot {
   {
     write_policy,
+    max_concurrent_updates,
     in_flight: 0UL,
+    peak_in_flight: 0UL,
+    overloaded: 0UL,
     applied: 0UL,
     current: 0UL,
     stale: 0UL,
@@ -62,6 +69,7 @@ fn CheckpointStore::record_update_error(
 ) -> Unit {
   let s = self.metrics
   self.metrics = match err {
+    UpdateLimitReached(_) => { ..s, overloaded: s.overloaded + 1UL, }
     MissingBaseRevision =>
       { ..s, revision_required: s.revision_required + 1UL, }
     MissingBaseIdentity =>
@@ -89,6 +97,7 @@ pub fn CheckpointMetricsSnapshot::prometheus_text(
     RequireBaseIdentity => "identity"
     ReadOnly => "read_only"
   }
+  let limit = self.max_concurrent_updates.unwrap_or(0)
   (
     $|# HELP envoy_ext_authz_checkpoint_updates_total Completed checkpoint update attempts by outcome.
     $|# TYPE envoy_ext_authz_checkpoint_updates_total counter
@@ -104,9 +113,16 @@ pub fn CheckpointMetricsSnapshot::prometheus_text(
     $|envoy_ext_authz_checkpoint_updates_total{outcome="invalid_candidate"} \{self.invalid_candidate}
     $|envoy_ext_authz_checkpoint_updates_total{outcome="store_error"} \{self.store_error}
     $|envoy_ext_authz_checkpoint_updates_total{outcome="cancelled"} \{self.cancelled}
-    $|# HELP envoy_ext_authz_checkpoint_updates_in_flight Checkpoint updates waiting for or holding the writer lock.
+    $|envoy_ext_authz_checkpoint_updates_total{outcome="overloaded"} \{self.overloaded}
+    $|# HELP envoy_ext_authz_checkpoint_updates_in_flight Updates compiling, queued or committing.
     $|# TYPE envoy_ext_authz_checkpoint_updates_in_flight gauge
     $|envoy_ext_authz_checkpoint_updates_in_flight \{self.in_flight}
+    $|# HELP envoy_ext_authz_checkpoint_updates_in_flight_peak Maximum concurrent updates on this checkpoint handle.
+    $|# TYPE envoy_ext_authz_checkpoint_updates_in_flight_peak gauge
+    $|envoy_ext_authz_checkpoint_updates_in_flight_peak \{self.peak_in_flight}
+    $|# HELP envoy_ext_authz_checkpoint_update_limit Maximum admitted updates, or zero when unlimited.
+    $|# TYPE envoy_ext_authz_checkpoint_update_limit gauge
+    $|envoy_ext_authz_checkpoint_update_limit \{limit}
     $|# HELP envoy_ext_authz_checkpoint_write_policy Active checkpoint write policy.
     $|# TYPE envoy_ext_authz_checkpoint_write_policy gauge
     $|envoy_ext_authz_checkpoint_write_policy{mode="\{mode}"} 1
