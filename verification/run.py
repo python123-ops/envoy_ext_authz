@@ -1299,7 +1299,8 @@ def is_reload_ack(line):
     return line.partition(b" ")[0] in (
         b"applied", b"rejected", b"current", b"stale", b"conflict", b"base-mismatch", b"identity-mismatch",
         b"revision-required", b"identity-required", b"read-only", b"overloaded", b"queue-timeout",
-        b"updates-drained", b"updates-pending", b"draining")
+        b"updates-drained", b"updates-pending", b"draining", b"ready", b"waiting",
+        b"threshold-regression", b"readiness-disabled")
 
 
 def send_reload_update(process, output, data, expected):
@@ -1607,6 +1608,11 @@ def verify_checkpoint(args, tmp, upstream, envoy):
         expect_exit(initialize, success=True)
 
         with instance("first", admin_port) as (service, update):
+            response, body = fetch_admin_text("/checkpoint-readiness")
+            if response.status != 200 or body != b"disabled\n":
+                raise AssertionError("unexpected readiness mode on a default checkpoint")
+            ack = update(b"ready-at 5", b"readiness-disabled 0")
+            check("unconfigured checkpoint refuses a runtime readiness target", 403, snapshot_ack=ack)
             initial = metrics("restoring the initial snapshot records no writes", "unconditional")
             response, _ = fetch_admin_text("/metrics", "POST")
             if response.status != 405 or response.headers.get("Allow") != "GET":
@@ -1854,6 +1860,97 @@ def verify_checkpoint(args, tmp, upstream, envoy):
         active.write_bytes(saved[:-1] + bytes([saved[-1] ^ 1]))
         code = expect_exit(command, success=False)
         check("corrupt checkpoint prevents startup", 503, "bob", startup_exit=code)
+    return cases
+
+
+def verify_checkpoint_readiness(args, tmp, upstream, envoy):
+    directory = tmp / "revision-gate"
+    directory.mkdir(mode=0o700)
+    subprocess.run([str(args.server), "checkpoint-init", str(directory)], check=True)
+    config = yaml.safe_load(CONFIG.read_text())
+    authz = next(c for c in config["static_resources"]["clusters"] if c["name"] == "authz")
+    configure_health_probe(config, authz, {
+        "grpc_health_check": {"service_name": "envoy.service.auth.v3.Authorization"},
+    })
+    config_path = tmp / "revision-gate.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+    command = [str(args.server), "reload-checkpoint", str(directory), "19006", "--ready-at-revision"]
+    cases = []
+
+    def probe(name, installed, minimum, status, ack=None):
+        ready = installed >= minimum
+        expected = f"{'ready' if ready else 'waiting'} {installed} {minimum}\n".encode("ascii")
+        response, body = fetch_admin_text("/checkpoint-readiness")
+        if (response.status != 200 or body != expected or response.headers.get("Cache-Control") != "no-store"
+                or response.headers.get_content_type() != "text/plain"):
+            raise AssertionError(f"{name}: inconsistent revision readiness {body!r}")
+        healthy = wait_for_health(admin_port, int(ready))
+        case = verify_request(upstream, name, status, user="alice" if status == 200 else None,
+                              upstream_authorization=False if status == 200 else None)
+        cases.append({**case, "revision": str(installed), "minimum": str(minimum),
+                      "healthy_authz_endpoints": healthy, **({"snapshot_ack": ack} if ack else {})})
+
+    @contextmanager
+    def revision_instance(label, options):
+        log = tmp / f"{label}.log"
+        address_path = tmp / f"{label}.addr"
+        gateway = envoy + [str(config_path), "--admin-address-path", str(address_path)]
+        with ExitStack() as processes:
+            service = processes.enter_context(running(command + options, log, 19001, stdin=subprocess.PIPE))
+            output = processes.enter_context(log.open("rb"))
+            processes.enter_context(running(gateway, tmp / f"{label}-envoy.log", 19000))
+            port = int(address_path.read_text().strip().rsplit(":", 1)[1])
+
+            def update(line, expected):
+                return send_reload_update(service, output, line + b"\n", expected)
+
+            yield port, update
+            service.stdin.close()
+            if service.wait(timeout=5) != 0:
+                raise AssertionError("revision-gated service did not close cleanly")
+
+    with revision_instance("revision-gate", ["2", "--min-revision", "0"]) as (admin_port, update):
+        probe("a restored checkpoint below the target stays out of rotation", 0, 2, 503)
+        response, _ = fetch_admin_text("/checkpoint-readiness", "POST")
+        if response.status != 405 or response.headers.get("Allow") != "GET":
+            raise AssertionError("checkpoint readiness endpoint must be read-only")
+        probe("a committed but outdated grant cannot admit Alice", 1, 2, 503,
+              update(b"1 acme=alice", b"applied 1"))
+        probe("failed candidate compilation cannot satisfy the readiness target", 1, 2, 503,
+              update(b"2 acme=unknown", b"rejected 1"))
+        pending = directory / "policy.pending"
+        pending.mkdir()
+        try:
+            probe("storage failure leaves the old grant unavailable", 1, 2, 503,
+                  update(b"2 empty", b"rejected 1"))
+        finally:
+            pending.rmdir()
+        probe("committed revocation makes the replica healthy without granting access", 2, 2, 403,
+              update(b"2 empty", b"applied 2"))
+        probe("a newer authorized policy reaches the upstream", 3, 2, 200,
+              update(b"3 acme=alice", b"applied 3"))
+        probe("raising the readiness target withdraws an active grant", 3, 5, 503,
+              update(b"ready-at 5", b"waiting 3"))
+        probe("a delayed control message cannot lower the target", 3, 5, 503,
+              update(b"ready-at 3", b"threshold-regression 3"))
+        probe("a malformed target cannot change membership", 3, 5, 503,
+              update(b"ready-at 05", b"rejected 3"))
+        probe("a revision above the target resumes service", 6, 5, 200,
+              update(b"6 acme=alice", b"applied 6"))
+        probe("repeating a satisfied target keeps the grant serving", 6, 5, 200,
+              update(b"ready-at 5", b"ready 6"))
+        probe("draining publications preserves a ready replica", 6, 5, 200,
+              update(b"drain-updates", b"updates-drained 6"))
+
+    digest = hashlib.sha256(b"acme=alice").hexdigest()
+    options = ["7", "--require-identity", "6", digest]
+    with revision_instance("restored-gate", options) as (admin_port, update):
+        probe("verified but superseded grant is unavailable on restart", 6, 7, 503)
+        probe("restored grant cannot reactivate through an equal retry", 6, 7, 503,
+              update(b"6 acme=alice", b"current 6"))
+        probe("replacement becomes healthy only after committing revocation", 7, 7, 403,
+              update(b"if-current 6 7 empty", b"applied 7"))
+
     return cases
 
 
@@ -2353,6 +2450,7 @@ def verify(args, tmp, upstream):
     cases.extend(verify_reload(args, tmp, upstream, envoy))
     cases.extend(verify_versioned_reload(args, tmp, upstream, envoy))
     cases.extend(verify_checkpoint(args, tmp, upstream, envoy))
+    cases.extend(verify_checkpoint_readiness(args, tmp, upstream, envoy))
     cases.extend(verify_metrics(args, tmp, upstream, envoy))
     cases.extend(verify_credentials(args, tmp, envoy))
     cases.extend(verify_problem_details(args, tmp, upstream, envoy))

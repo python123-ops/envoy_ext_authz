@@ -25,9 +25,9 @@ pub fn new_versioned_server(@envoy_ext_authz.Service, revision~ : UInt64, readin
 
 pub async fn serve(@envoy_ext_authz.Service, host? : String, port? : Int32) -> Unit
 
-pub async fn[R] with_checkpoint_async_server(String, (Bytes) -> @envoy_ext_authz.AsyncService raise, async (CheckpointServer[@envoy_ext_authz.AsyncService]) -> R, requirement? : CheckpointRequirement, write_policy? : CheckpointWritePolicy, max_concurrent_updates? : Int32, update_queue_timeout_ms? : Int32, readiness? : Readiness, policy_timeout_ms? : Int32, max_in_flight? : Int32, shared_capacity? : PolicyCapacity) -> R
+pub async fn[R] with_checkpoint_async_server(String, (Bytes) -> @envoy_ext_authz.AsyncService raise, async (CheckpointServer[@envoy_ext_authz.AsyncService]) -> R, requirement? : CheckpointRequirement, write_policy? : CheckpointWritePolicy, max_concurrent_updates? : Int32, update_queue_timeout_ms? : Int32, readiness? : Readiness, ready_at_revision? : UInt64, policy_timeout_ms? : Int32, max_in_flight? : Int32, shared_capacity? : PolicyCapacity) -> R
 
-pub async fn[R] with_checkpoint_server(String, (Bytes) -> @envoy_ext_authz.Service raise, async (CheckpointServer[@envoy_ext_authz.Service]) -> R, requirement? : CheckpointRequirement, write_policy? : CheckpointWritePolicy, max_concurrent_updates? : Int32, update_queue_timeout_ms? : Int32, readiness? : Readiness) -> R
+pub async fn[R] with_checkpoint_server(String, (Bytes) -> @envoy_ext_authz.Service raise, async (CheckpointServer[@envoy_ext_authz.Service]) -> R, requirement? : CheckpointRequirement, write_policy? : CheckpointWritePolicy, max_concurrent_updates? : Int32, update_queue_timeout_ms? : Int32, readiness? : Readiness, ready_at_revision? : UInt64) -> R
 
 // Errors
 #derive(@debug.Debug)
@@ -55,6 +55,13 @@ pub(all) suberror CheckpointPreconditionError {
 pub(all) suberror CheckpointQueueError {
   InvalidUpdateQueueTimeout(Int32)
   UpdateQueueTimeout(Int32)
+}
+
+#derive(@debug.Debug)
+pub(all) suberror CheckpointReadinessError {
+  ConflictingReadinessModes
+  RevisionReadinessDisabled
+  ReadyRevisionRegression(UInt64)
 }
 
 #derive(@debug.Debug)
@@ -128,6 +135,12 @@ pub struct CheckpointMetricsSnapshot {
 }
 pub fn CheckpointMetricsSnapshot::prometheus_text(Self) -> String
 
+pub struct CheckpointReadinessSnapshot {
+  installed : UInt64
+  minimum : UInt64
+  ready : Bool
+}
+
 #derive(Eq, @debug.Debug)
 pub(all) enum CheckpointRequirement {
   MinimumRevision(UInt64)
@@ -142,6 +155,8 @@ pub async fn[T] CheckpointServer::apply(Self[T], PolicySnapshot, reject_conflict
 pub fn[T] CheckpointServer::current_identity(Self[T]) -> PolicyIdentity
 pub fn[T] CheckpointServer::current_revision(Self[T]) -> UInt64
 pub async fn[T] CheckpointServer::drain_updates(Self[T], timeout_ms? : Int32) -> Bool
+pub fn[T] CheckpointServer::raise_ready_revision(Self[T], UInt64) -> Unit raise CheckpointReadinessError
+pub fn[T] CheckpointServer::revision_readiness(Self[T]) -> CheckpointReadinessSnapshot?
 pub fn[T] CheckpointServer::update_metrics(Self[T]) -> CheckpointMetricsSnapshot
 
 pub struct CheckpointStore {

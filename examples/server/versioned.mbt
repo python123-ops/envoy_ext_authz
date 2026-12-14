@@ -70,6 +70,7 @@ async fn run_versioned_listener(
   tasks : Array[async () -> Unit],
   identity? : () -> @transport.PolicyIdentity,
   metrics? : () -> @transport.CheckpointMetricsSnapshot,
+  readiness? : () -> @transport.CheckpointReadinessSnapshot?,
 ) -> Unit {
   if port is Some(p) {
     tasks.push(() => {
@@ -84,6 +85,18 @@ async fn run_versioned_listener(
       }
       if metrics is Some(snapshot) {
         routes["/metrics"] = () => snapshot().prometheus_text()
+      }
+      if readiness is Some(read) {
+        routes["/checkpoint-readiness"] = () => {
+          guard read() is Some(s) else { return "disabled\n" }
+          let state = if s.ready { "ready" } else { "waiting" }
+          state +
+          " " +
+          s.installed.to_string() +
+          " " +
+          s.minimum.to_string() +
+          "\n"
+        }
       }
       serve_text_endpoint(p, routes)
     })

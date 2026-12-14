@@ -5,6 +5,7 @@ priv struct CheckpointOptions {
   write_policy : @transport.CheckpointWritePolicy
   max_concurrent_updates : Int32?
   update_queue_timeout_ms : Int32?
+  ready_at_revision : UInt64?
   requirement : @transport.CheckpointRequirement?
 }
 
@@ -38,10 +39,15 @@ fn checkpoint_options(args : ArrayView[String]) -> CheckpointOptions raise {
     }
     _ => (args, None)
   }
-  let (limit_args, update_queue_timeout_ms) = match remaining {
+  let (queue_args, ready_at_revision) = match remaining {
+    [.. rest, "--ready-at-revision", value] =>
+      (rest, Some(parse_revision(value)))
+    _ => (remaining, None)
+  }
+  let (limit_args, update_queue_timeout_ms) = match queue_args {
     [.. rest, "--queue-timeout-ms", value] =>
       (rest, Some(positive_checkpoint_option(value)))
-    _ => (remaining, None)
+    _ => (queue_args, None)
   }
   let (policy_args, max_concurrent_updates) = match limit_args {
     [.. rest, "--max-updates", value] =>
@@ -69,6 +75,7 @@ fn checkpoint_options(args : ArrayView[String]) -> CheckpointOptions raise {
     write_policy,
     max_concurrent_updates,
     update_queue_timeout_ms,
+    ready_at_revision,
     requirement,
   }
 }
@@ -116,6 +123,15 @@ async fn checkpoint_reply(
   reject_conflicts~ : Bool,
 ) -> String {
   match line {
+    [.. b"ready-at ", .. field] => {
+      let minimum = parse_revision(@utf8.decode(field))
+      live.raise_ready_revision(minimum)
+      if live.current_revision() >= minimum {
+        "ready"
+      } else {
+        "waiting"
+      }
+    }
     b"drain-updates" => {
       ignore(live.drain_updates())
       "updates-drained"
@@ -143,6 +159,7 @@ async fn serve_checkpoint_orders(
     write_policy,
     max_concurrent_updates,
     update_queue_timeout_ms,
+    ready_at_revision,
     requirement,
   } = options
   @transport.with_checkpoint_server(
@@ -157,6 +174,8 @@ async fn serve_checkpoint_orders(
           () => {
             read_snapshot_lines(@stdio.stdin, line => {
               let result = checkpoint_reply(live, line, reject_conflicts~) catch {
+                @transport.ReadyRevisionRegression(_) => "threshold-regression"
+                @transport.RevisionReadinessDisabled => "readiness-disabled"
                 @transport.UpdatesDraining => "draining"
                 @transport.UpdateLimitReached(_) => "overloaded"
                 @transport.UpdateQueueTimeout(_) => "queue-timeout"
@@ -176,11 +195,13 @@ async fn serve_checkpoint_orders(
         ],
         identity=() => live.current_identity(),
         metrics=() => live.update_metrics(),
+        readiness=() => live.revision_readiness(),
       )
     },
     requirement?,
     write_policy~,
     max_concurrent_updates?,
     update_queue_timeout_ms?,
+    ready_at_revision?,
   )
 }
