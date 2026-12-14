@@ -17,7 +17,7 @@ python3 verification/run.py --demo --output _build/tenant-demo.json
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.50` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.50 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.50` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.51` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.51 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.51` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -677,6 +677,18 @@ moon run examples/server --target native -- reload-checkpoint order-checkpoint 1
 
 这个时限只覆盖排队。策略编译、已开始的文件提交和关闭实例所需的时间单独计算，调用方收到结果的时间可能晚于设定值。异步鉴权请求仍使用独立的 `policy_timeout_ms`。[写锁竞争与 gRPC 测试](transport/checkpoint_queue_wbtest.mbt) · [启动配置与 Envoy 联调结果](verification/checkpoint-queue-timeout-results.json)
 
+### 停止策略发布并交接检查点
+
+替换副本前，可以先停止接收新策略，让已接收的更新完成，再核对最终版本。同步和异步服务都可调用 `live.drain_updates(timeout_ms=5000)`，直接管理检查点时调用 `store.drain_updates(timeout_ms=5000)`。等待期间，鉴权仍按当前已提交的策略执行，已经排队的更新仍有机会生效。
+
+- 返回 `true` 表示所有已接收的更新都已结束。更新可能因基准冲突、排队超时或存储故障而失败，交接前应比较 `live.current_identity()` 与发布记录。
+- 返回 `false` 表示仍有更新未结束。可再次调用同一方法等待。省略 `timeout_ms` 会一直等待，传入 0 或负数会立即检查。超时或取消等待都不会取消写入任务，也不会恢复发布。
+- 从首次调用起，当前实例在编译前拒绝新更新并返回 `UpdatesDraining`。目录锁保留到 `close()` 或服务回调退出。重新打开检查点后，新的实例按启动配置接收更新。
+
+订单示例接受标准输入命令 `drain-updates` 或 `drain-updates 5000`。可选参数为非负十进制毫秒数。回执 `updates-drained 6` 表示最终版本为 6，`updates-pending 6` 表示当前版本为 6，仍有任务未结束。后续更新收到 `draining 6`。示例串行读取命令，等待未完成写入的场景由并发 SDK 测试覆盖。
+
+交接时，先用 `/checkpoint-identity` 核对最终快照，再按部署流程将旧副本移出流量并关闭。新副本可用 `--require-identity` 校验同一快照后启动。停止发布不会改变 gRPC 就绪状态。[并发交接测试](transport/checkpoint_drain_wbtest.mbt) · [Envoy 交接验证](verification/checkpoint-drain-results.json)
+
 ### 查看副本的写入模式和更新结果
 
 给 `reload-checkpoint` 指定查询端口后，执行 `curl -fsS http://127.0.0.1:19006/metrics`。例如，部署时要求核对完整基准，采集结果中应出现 `envoy_ext_authz_checkpoint_write_policy{mode="identity"} 1`。即使还没有发布过更新，也能核对该副本的写入模式。
@@ -687,11 +699,12 @@ moon run examples/server --target native -- reload-checkpoint order-checkpoint 1
 | `envoy_ext_authz_checkpoint_update_limit` | 实例的并发更新上限。指标值 0 表示未配置上限。 |
 | `envoy_ext_authz_checkpoint_queue_timeout_ms` | 等待写锁的时限，单位为毫秒。指标值 0 表示未配置时限。 |
 | `envoy_ext_authz_checkpoint_updates_queued` | 正在等待写锁的更新数，已计入进行中的更新数。 |
+| `envoy_ext_authz_checkpoint_updates_draining` | 停止接收更新后保持为 1。此时若 `updates_in_flight` 为 0，说明已接收的更新都已结束。 |
 | `envoy_ext_authz_checkpoint_updates_in_flight` | 正在编译、排队或提交的更新数。 |
 | `envoy_ext_authz_checkpoint_updates_in_flight_peak` | 本次打开检查点以来的并发更新峰值。 |
 | `envoy_ext_authz_checkpoint_updates_total` | 按 `outcome` 累计已结束的更新，每次调用只记一个结果。 |
 
-计数器区分成功提交 `applied`、重复版本 `current`、过期版本 `stale` 和版本冲突 `conflict`。缺少基准会计入 `revision_required` 或 `identity_required`，基准不符会计入 `revision_mismatch` 或 `identity_mismatch`。其余结果为只读拒绝 `read_only`、并发满额 `overloaded`、等待写锁超时 `queue_timeout`、候选过大或编译失败 `invalid_candidate`、存储失败 `store_error` 和任务取消 `cancelled`。
+计数器区分成功提交 `applied`、重复版本 `current`、过期版本 `stale` 和版本冲突 `conflict`。缺少基准会计入 `revision_required` 或 `identity_required`，基准不符会计入 `revision_mismatch` 或 `identity_mismatch`。其余结果为只读拒绝 `read_only`、停止发布后拒绝更新 `drain_rejected`、并发满额 `overloaded`、等待写锁超时 `queue_timeout`、候选过大或编译失败 `invalid_candidate`、存储失败 `store_error` 和任务取消 `cancelled`。
 
 业务代码可以调用 `live.update_metrics()` 或 `store.update_metrics()` 获取快照，再用 `prometheus_text()` 导出。统计范围是当前实例的 `apply` 和 `save_if_newer` 调用。重新打开检查点后计数归零。启动恢复、指标查询和示例在调用 SDK 前拒绝的格式错误指令均不计入。指标不包含用户、策略原文、摘要、文件路径或版本号。核对发布内容仍用 `/checkpoint-identity`。[检查点指标与写入故障联调结果](verification/checkpoint-metrics-results.json)
 

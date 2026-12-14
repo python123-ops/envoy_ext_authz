@@ -1298,7 +1298,8 @@ def verify_recent_mfa(args, directory, upstream, envoy, key, valid):
 def is_reload_ack(line):
     return line.partition(b" ")[0] in (
         b"applied", b"rejected", b"current", b"stale", b"conflict", b"base-mismatch", b"identity-mismatch",
-        b"revision-required", b"identity-required", b"read-only", b"overloaded", b"queue-timeout")
+        b"revision-required", b"identity-required", b"read-only", b"overloaded", b"queue-timeout",
+        b"updates-drained", b"updates-pending", b"draining")
 
 
 def send_reload_update(process, output, data, expected):
@@ -1504,7 +1505,7 @@ def verify_checkpoint(args, tmp, upstream, envoy):
         cases.append({"case": label, "revision": str(revision), "payload_sha256": digest})
         return body.rstrip(b"\n")
 
-    def metrics(label, mode, *, limit=0, peak=0, queue_ms=0, **counts):
+    def metrics(label, mode, *, limit=0, peak=0, queue_ms=0, draining=False, **counts):
         response, body = fetch_admin_text("/metrics")
         headers = response.headers
         if (response.status != 200 or headers.get_content_type() != "text/plain"
@@ -1516,10 +1517,11 @@ def verify_checkpoint(args, tmp, upstream, envoy):
         capacity = "envoy_ext_authz_checkpoint_update_limit"
         queued = "envoy_ext_authz_checkpoint_updates_queued"
         timeout = "envoy_ext_authz_checkpoint_queue_timeout_ms"
+        drain = "envoy_ext_authz_checkpoint_updates_draining"
         policy = "envoy_ext_authz_checkpoint_write_policy"
         outcomes = ("applied", "current", "stale", "conflict", "revision_required", "identity_required",
                     "revision_mismatch", "identity_mismatch", "read_only", "invalid_candidate",
-                    "store_error", "cancelled", "overloaded", "queue_timeout")
+                    "store_error", "cancelled", "overloaded", "queue_timeout", "drain_rejected")
         if counts.keys() - set(outcomes):
             raise AssertionError(f"{label}: unknown expected outcome")
         expected = [f'{counter}{{outcome="{key}"}} {counts.get(key, 0)}' for key in outcomes]
@@ -1528,6 +1530,7 @@ def verify_checkpoint(args, tmp, upstream, envoy):
                          f"# TYPE {capacity} gauge", f"{capacity} {limit}",
                          f"# TYPE {queued} gauge", f"{queued} 0",
                          f"# TYPE {timeout} gauge", f"{timeout} {queue_ms}",
+                         f"# TYPE {drain} gauge", f"{drain} {int(draining)}",
                          f"# TYPE {gauge}_peak gauge", f"{gauge}_peak {peak}"])
         lines = body.decode("ascii").splitlines()
         if (sorted(line for line in lines if not line.startswith("# HELP ")) != sorted(expected)
@@ -1535,7 +1538,8 @@ def verify_checkpoint(args, tmp, upstream, envoy):
                 or re.search(rb"[0-9a-f]{64}", body)):
             raise AssertionError(f"{label}: unexpected checkpoint series, counts or identifying data")
         cases.append({"case": label, "write_policy": mode, "updates": counts, "in_flight": 0,
-                      "update_limit": limit, "peak_in_flight": peak, "queue_timeout_ms": queue_ms, "queued": 0})
+                      "update_limit": limit, "peak_in_flight": peak, "queue_timeout_ms": queue_ms, "queued": 0,
+                      "draining": draining})
         return body
 
     def expect_exit(argv, *, success):
@@ -1809,6 +1813,42 @@ def verify_checkpoint(args, tmp, upstream, envoy):
             service.stdin.close()
             if service.wait(timeout=5) != 0:
                 raise AssertionError("read-only checkpoint failed to stop on EOF")
+
+        with instance("drain", admin_port, store=other_store, write_policy="identity",
+                      requirement=("--require-identity", "5", bob_digest)) as (service, update):
+            for invalid in (b"drain-updates -1", b"drain-updates 01", b"drain-updates 2147483648",
+                            b"drain-updates 0 extra"):
+                update(invalid, b"rejected 5")
+            metrics("malformed drain commands keep publication open", "identity")
+            ack = update(b"if-identity " + current + b" 6 acme=alice", b"applied 6")
+            check("publishing before drain transfers access to Alice", 200, snapshot_ack=ack)
+            before = other_active.read_bytes()
+            ack = update(b"drain-updates 0", b"updates-drained 6")
+            check("update drain leaves authorization available", 200, snapshot_ack=ack)
+            final = identity("drained replica reports the last committed identity", 6, b"acme=alice")
+            for prefix, label in [(b"", "unconditional"), (b"if-current 6 ", "revision-based"),
+                                  (b"if-identity " + final + b" ", "identity-based")]:
+                ack = update(prefix + b"7 acme=bob", b"draining 6")
+                check(f"drain blocks {label} attempts to restore Bob's access", 403, "bob", snapshot_ack=ack)
+            ack = update(b"drain-updates", b"updates-drained 6")
+            check("repeated drain keeps the same policy serving", 200, snapshot_ack=ack, revision=read_revision("6"))
+            metrics("drain counts refused publications separately from missing bases", "identity",
+                    peak=1, draining=True, applied=1, drain_rejected=3)
+            if other_active.read_bytes() != before or (other_store / "policy.pending").exists():
+                raise AssertionError("drained replica staged or modified a checkpoint")
+            service.stdin.close()
+            if service.wait(timeout=5) != 0:
+                raise AssertionError("drained replica failed to stop")
+
+        with instance("after-drain", admin_port, store=other_store, write_policy="identity",
+                      requirement=("--require-identity", *final.decode("ascii").split())) as (service, update):
+            metrics("verified restart opens a fresh publication handle", "identity")
+            check("revocation survives the drained replica handoff", 403, "bob")
+            ack = update(b"if-identity " + final + b" 7 empty", b"applied 7")
+            check("new handle accepts a revocation from the drained base", 403, snapshot_ack=ack)
+            service.stdin.close()
+            if service.wait(timeout=5) != 0:
+                raise AssertionError("replacement replica failed to stop")
 
         saved = active.read_bytes()
         active.write_bytes(saved[:-1] + bytes([saved[-1] ^ 1]))

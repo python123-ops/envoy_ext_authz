@@ -37,6 +37,11 @@ pub(all) suberror AsyncServerConfigError {
 }
 
 #derive(@debug.Debug)
+pub(all) suberror CheckpointDrainError {
+  UpdatesDraining
+}
+
+#derive(@debug.Debug)
 pub(all) suberror CheckpointIdentityError {
   BaseIdentityMismatch(UInt64)
 }
@@ -101,6 +106,8 @@ pub struct CheckpointMetricsSnapshot {
   write_policy : CheckpointWritePolicy
   max_concurrent_updates : Int32?
   update_queue_timeout_ms : Int32?
+  draining : Bool
+  drain_rejected : UInt64
   in_flight : UInt64
   queued : UInt64
   queue_timeout : UInt64
@@ -134,6 +141,7 @@ pub struct CheckpointServer[T] {
 pub async fn[T] CheckpointServer::apply(Self[T], PolicySnapshot, reject_conflicts? : Bool, expected_revision? : UInt64, expected_identity? : PolicyIdentity) -> PolicyUpdate
 pub fn[T] CheckpointServer::current_identity(Self[T]) -> PolicyIdentity
 pub fn[T] CheckpointServer::current_revision(Self[T]) -> UInt64
+pub async fn[T] CheckpointServer::drain_updates(Self[T], timeout_ms? : Int32) -> Bool
 pub fn[T] CheckpointServer::update_metrics(Self[T]) -> CheckpointMetricsSnapshot
 
 pub struct CheckpointStore {
@@ -141,6 +149,7 @@ pub struct CheckpointStore {
 }
 pub async fn CheckpointStore::close(Self) -> Unit nocancel
 pub fn CheckpointStore::current(Self) -> PolicySnapshot
+pub async fn CheckpointStore::drain_updates(Self, timeout_ms? : Int32) -> Bool
 pub async fn CheckpointStore::initialize(String, PolicySnapshot, write_policy? : CheckpointWritePolicy, max_concurrent_updates? : Int32, update_queue_timeout_ms? : Int32) -> Self
 pub async fn CheckpointStore::open(String, requirement? : CheckpointRequirement, write_policy? : CheckpointWritePolicy, max_concurrent_updates? : Int32, update_queue_timeout_ms? : Int32) -> Self
 pub async fn CheckpointStore::save_if_newer(Self, PolicySnapshot, reject_conflicts? : Bool, expected_revision? : UInt64, expected_identity? : PolicyIdentity) -> PolicyUpdate

@@ -23,6 +23,17 @@ pub fn[T] CheckpointServer::current_identity(
 }
 
 ///|
+/// Stop new publications for this server and wait for admitted updates.
+/// Authorization checks continue. True means the final identity can be read,
+/// even if some writers failed. A timed-out wait can be repeated.
+pub async fn[T] CheckpointServer::drain_updates(
+  self : CheckpointServer[T],
+  timeout_ms? : Int32,
+) -> Bool {
+  self.store.drain_updates(timeout_ms?)
+}
+
+///|
 /// Compile the snapshot, commit it to disk, then install it for new checks.
 /// A failed build or write leaves the previously installed service in place.
 /// For valid candidates, reject_conflicts detects reuse of the installed revision

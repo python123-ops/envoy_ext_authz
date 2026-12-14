@@ -4,6 +4,8 @@ pub struct CheckpointMetricsSnapshot {
   write_policy : CheckpointWritePolicy
   max_concurrent_updates : Int32?
   update_queue_timeout_ms : Int32?
+  draining : Bool
+  drain_rejected : UInt64
   in_flight : UInt64
   queued : UInt64
   queue_timeout : UInt64
@@ -33,6 +35,8 @@ fn CheckpointMetricsSnapshot::new(
     write_policy,
     max_concurrent_updates,
     update_queue_timeout_ms,
+    draining: false,
+    drain_rejected: 0UL,
     in_flight: 0UL,
     queued: 0UL,
     queue_timeout: 0UL,
@@ -76,6 +80,7 @@ fn CheckpointStore::record_update_error(
 ) -> Unit {
   let s = self.metrics
   self.metrics = match err {
+    UpdatesDraining => { ..s, drain_rejected: s.drain_rejected + 1UL, }
     UpdateQueueTimeout(_) => { ..s, queue_timeout: s.queue_timeout + 1UL, }
     UpdateLimitReached(_) => { ..s, overloaded: s.overloaded + 1UL, }
     MissingBaseRevision =>
@@ -107,6 +112,7 @@ pub fn CheckpointMetricsSnapshot::prometheus_text(
   }
   let limit = self.max_concurrent_updates.unwrap_or(0)
   let timeout = self.update_queue_timeout_ms.unwrap_or(0)
+  let draining = if self.draining { 1 } else { 0 }
   (
     $|# HELP envoy_ext_authz_checkpoint_updates_total Completed checkpoint update attempts by outcome.
     $|# TYPE envoy_ext_authz_checkpoint_updates_total counter
@@ -124,6 +130,10 @@ pub fn CheckpointMetricsSnapshot::prometheus_text(
     $|envoy_ext_authz_checkpoint_updates_total{outcome="cancelled"} \{self.cancelled}
     $|envoy_ext_authz_checkpoint_updates_total{outcome="overloaded"} \{self.overloaded}
     $|envoy_ext_authz_checkpoint_updates_total{outcome="queue_timeout"} \{self.queue_timeout}
+    $|envoy_ext_authz_checkpoint_updates_total{outcome="drain_rejected"} \{self.drain_rejected}
+    $|# HELP envoy_ext_authz_checkpoint_updates_draining One after update admission stops, including after the last writer finishes.
+    $|# TYPE envoy_ext_authz_checkpoint_updates_draining gauge
+    $|envoy_ext_authz_checkpoint_updates_draining \{draining}
     $|# HELP envoy_ext_authz_checkpoint_updates_queued Updates waiting for the checkpoint writer lock.
     $|# TYPE envoy_ext_authz_checkpoint_updates_queued gauge
     $|envoy_ext_authz_checkpoint_updates_queued \{self.queued}

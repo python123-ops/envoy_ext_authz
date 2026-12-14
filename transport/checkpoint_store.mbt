@@ -86,6 +86,13 @@ pub(all) suberror CheckpointQueueError {
 }
 
 ///|
+/// This handle has stopped admitting policy publications.
+#derive(Debug)
+pub(all) suberror CheckpointDrainError {
+  UpdatesDraining
+}
+
+///|
 /// An exclusive, process-restart checkpoint in a trusted local directory.
 pub struct CheckpointStore {
   priv write_policy : CheckpointWritePolicy
@@ -96,6 +103,7 @@ pub struct CheckpointStore {
   priv pending_path : String
   priv lock_file : @fs.File
   priv mutex : @async.Mutex
+  priv updates_idle : @cond_var.Cond
   priv mut closed : Bool
   priv mut snapshot : PolicySnapshot
 }
@@ -231,6 +239,7 @@ async fn acquire_checkpoint_store(
     pending_path,
     lock_file,
     mutex: @async.Mutex(),
+    updates_idle: @cond_var.Cond(),
     closed: false,
     snapshot,
   }
@@ -365,6 +374,9 @@ async fn CheckpointStore::commit_if_newer(
         s.cancelled
       },
     }
+    if s.draining && s.in_flight == 1UL {
+      self.updates_idle.broadcast()
+    }
   }
   let on_commit = {
     errdefer {
@@ -405,6 +417,7 @@ fn CheckpointStore::reserve_update(
   expected_identity : PolicyIdentity?,
 ) -> Unit raise {
   guard !self.closed else { raise StoreClosed }
+  guard !self.metrics.draining else { raise UpdatesDraining }
   self.check_write_policy(expected_revision, expected_identity)
   let s = self.metrics
   if self.max_concurrent_updates is Some(limit) &&
@@ -499,9 +512,50 @@ async fn CheckpointStore::try_commit(
 }
 
 ///|
-/// Finish any active publication, release the process lock, and reject later saves.
+fn CheckpointStore::stop_updates(self : CheckpointStore) -> Unit {
+  if !self.metrics.draining {
+    self.metrics = { ..self.metrics, draining: true, }
+  }
+}
+
+///|
+async fn CheckpointStore::wait_updates_idle(
+  self : CheckpointStore,
+) -> Unit noraise {
+  while self.metrics.in_flight > 0UL {
+    self.updates_idle.wait()
+  }
+}
+
+///|
+/// Permanently stop admitting updates on this handle and wait for every
+/// admitted attempt to finish. Keep the directory lock until close.
+/// A nonpositive timeout polls immediately. Omit it to wait indefinitely.
+/// False means updates are still outstanding. A timeout or cancelled wait
+/// leaves admission stopped and does not cancel any writer.
+pub async fn CheckpointStore::drain_updates(
+  self : CheckpointStore,
+  timeout_ms? : Int32,
+) -> Bool {
+  self.stop_updates()
+  if self.metrics.in_flight == 0UL {
+    return true
+  }
+  match timeout_ms {
+    None => self.wait_updates_idle()
+    Some(ms) if ms <= 0 => return false
+    Some(ms) =>
+      ignore(@async.with_timeout_opt(ms, () => self.wait_updates_idle()))
+  }
+  self.metrics.in_flight == 0UL
+}
+
+///|
+/// Stop admission, finish all admitted updates, then release the process lock.
 pub async fn CheckpointStore::close(self : CheckpointStore) -> Unit nocancel {
+  self.stop_updates()
   @async.protect_from_cancel(() => {
+    self.wait_updates_idle()
     self.mutex.acquire()
     defer self.mutex.release()
     if !self.closed {

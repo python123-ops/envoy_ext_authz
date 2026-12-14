@@ -110,6 +110,29 @@ async fn apply_checkpoint_line(
 }
 
 ///|
+async fn checkpoint_reply(
+  live : @transport.CheckpointServer[@authz.Service],
+  line : BytesView,
+  reject_conflicts~ : Bool,
+) -> String {
+  match line {
+    b"drain-updates" => {
+      ignore(live.drain_updates())
+      "updates-drained"
+    }
+    [.. b"drain-updates ", .. field] => {
+      guard control_number(field) is Some(timeout_ms) else { return "rejected" }
+      if live.drain_updates(timeout_ms~) {
+        "updates-drained"
+      } else {
+        "updates-pending"
+      }
+    }
+    _ => update_reply(apply_checkpoint_line(live, line, reject_conflicts~))
+  }
+}
+
+///|
 async fn serve_checkpoint_orders(
   directory : String,
   options : CheckpointOptions,
@@ -133,9 +156,8 @@ async fn serve_checkpoint_orders(
           () => live.server.serve(host="127.0.0.1", port=19001),
           () => {
             read_snapshot_lines(@stdio.stdin, line => {
-              let result = update_reply(
-                apply_checkpoint_line(live, line, reject_conflicts~),
-              ) catch {
+              let result = checkpoint_reply(live, line, reject_conflicts~) catch {
+                @transport.UpdatesDraining => "draining"
                 @transport.UpdateLimitReached(_) => "overloaded"
                 @transport.UpdateQueueTimeout(_) => "queue-timeout"
                 @transport.MissingBaseRevision => "revision-required"
