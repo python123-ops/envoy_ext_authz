@@ -41,6 +41,7 @@ async test "matching revision alone never admits a grant with a different payloa
           }
           assert_eq(before.exact_identity, Some(revoke.identity()))
           assert_false(before.ready)
+          assert_eq(before.state(), DigestMismatch)
           assert_eq(live.current_identity(), grant.identity())
           assert_true(live.apply(grant) is AlreadyCurrent)
           blocked()
@@ -54,6 +55,9 @@ async test "matching revision alone never admits a grant with a different payloa
           @fs.rmdir(pending)
           blocked()
           assert_true(live.apply(next) is Applied)
+          assert_true(
+            live.revision_readiness().unwrap().state() is TargetSatisfied,
+          )
           assert_health_state(channel, b"\x08\x01")
           assert_eq(
             channel.unary(check_path, request).one(),
@@ -61,6 +65,7 @@ async test "matching revision alone never admits a grant with a different payloa
           )
           assert_eq(calls, 1)
           assert_false(before.ready)
+          assert_eq(before.state(), DigestMismatch)
         })
       },
       ready_at_identity=revoke.identity(),
@@ -93,6 +98,7 @@ async test "async readiness withdraws on a newer revision even for identical byt
             versioned_allow_reply,
           )
           assert_true(live.apply(next) is Applied)
+          assert_eq(live.revision_readiness().unwrap().state(), AheadOfTarget)
           assert_health_state(channel, b"\x08\x02")
           assert_eq(channel.unary(check_path, request).grpc_status, 14)
           live.advance_ready_identity(next.identity())
@@ -199,6 +205,7 @@ async test "exact readiness cannot be mixed with manual or minimum revision gate
           err => Err(err)
         }
         assert_true(result is Err(ConflictingReadinessModes))
+        assert_eq(live.revision_readiness().unwrap().state(), BehindTarget)
         assert_true(
           live.revision_readiness()
           is Some({ exact_identity: None, ready: false, .. }),

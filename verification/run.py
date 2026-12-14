@@ -1863,6 +1863,18 @@ def verify_checkpoint(args, tmp, upstream, envoy):
     return cases
 
 
+def check_readiness_metrics(port, mode, state):
+    response, body = fetch_admin_text("/metrics", port=port)
+    metric = "envoy_ext_authz_checkpoint_readiness"
+    states = ("ready", "behind", "ahead", "digest_mismatch")
+    expected = [f'{metric}{{mode="{mode}",state="{key}"}} {int(key == state)}' for key in states]
+    lines = body.decode("ascii").splitlines()
+    if (response.status != 200 or state not in states or lines.count(f"# TYPE {metric} gauge") != 1
+            or sorted(line for line in lines if line.startswith(metric)) != sorted(expected)
+            or re.search(rb"[0-9a-f]{64}|alice|acme|bob", body)):
+        raise AssertionError(f"unexpected checkpoint metrics for {mode} target, expected {state}")
+
+
 def verify_checkpoint_readiness(args, tmp, upstream, envoy):
     directory = tmp / "revision-gate"
     directory.mkdir(mode=0o700)
@@ -1885,6 +1897,13 @@ def verify_checkpoint_readiness(args, tmp, upstream, envoy):
         if (response.status != 200 or body != expected or response.headers.get("Cache-Control") != "no-store"
                 or response.headers.get_content_type() != "text/plain"):
             raise AssertionError(f"{name}: inconsistent revision readiness {body!r}")
+        if ready:
+            state = "ready"
+        elif installed == minimum:
+            state = "digest_mismatch"
+        else:
+            state = "behind" if installed < minimum else "ahead"
+        check_readiness_metrics(19006, "minimum" if exact_ready is None else "exact", state)
         healthy = wait_for_health(admin_port, int(ready))
         case = verify_request(upstream, name, status, user="alice" if status == 200 else None,
                               upstream_authorization=False if status == 200 else None)
@@ -1992,6 +2011,117 @@ def verify_checkpoint_readiness(args, tmp, upstream, envoy):
         probe("the confirmed revocation restores health and denies Alice", 10, 10, 403,
               update(b"10 empty", b"applied 10"), exact_ready=True)
 
+    return cases
+
+
+def authz_request_counts(admin_port):
+    response, body = fetch_admin_text("/clusters?format=json", port=admin_port)
+    if response.status != 200:
+        raise AssertionError("cannot read per-endpoint Envoy counters")
+    cluster = next(c for c in json.loads(body)["cluster_statuses"] if c["name"] == "authz")
+    counts = {}
+    for host in cluster["host_statuses"]:
+        port = host["address"]["socket_address"]["port_value"]
+        total = next(s for s in host["stats"] if s["name"] == "rq_total")
+        counts[port] = int(total.get("value", 0))
+    return counts
+
+
+def verify_checkpoint_rollout(args, tmp, upstream, envoy):
+    ports = (19201, 19202)
+    queries = (19206, 19207)
+    config = yaml.safe_load(CONFIG.read_text())
+    authz = next(c for c in config["static_resources"]["clusters"] if c["name"] == "authz")
+    endpoints = authz["load_assignment"]["endpoints"][0]["lb_endpoints"]
+    endpoints.append(copy.deepcopy(endpoints[0]))
+    for endpoint, port in zip(endpoints, ports):
+        endpoint["endpoint"]["address"]["socket_address"]["port_value"] = port
+    configure_health_probe(config, authz, {
+        "grpc_health_check": {"service_name": "envoy.service.auth.v3.Authorization"},
+    })
+    path = tmp / "rollout.yaml"
+    path.write_text(yaml.safe_dump(config))
+    address = tmp / "rollout.addr"
+    grant = hashlib.sha256(b"acme=alice").hexdigest()
+    revoke = hashlib.sha256(b"empty").hexdigest()
+    cases = []
+    with ExitStack() as stack:
+        def start(i, revision, digest):
+            directory = tmp / f"replica-{i}"
+            if not directory.exists():
+                directory.mkdir(mode=0o700)
+                subprocess.run([str(args.server), "checkpoint-init", str(directory)], check=True)
+            command = [str(args.server), "reload-checkpoint", str(directory), str(queries[i]),
+                       "--grpc-port", str(ports[i]), "--strict-revisions", "--ready-at-identity",
+                       str(revision), digest]
+            log = tmp / f"replica-{i}-{revision}.log"
+            server = stack.enter_context(running(command, log, ports[i], stdin=subprocess.PIPE))
+            return server, stack.enter_context(log.open("rb"))
+
+        replicas = [start(i, 1, grant) for i in range(2)]
+        gateway = envoy + [str(path), "--admin-address-path", str(address)]
+        stack.enter_context(running(gateway, tmp / "rollout-envoy.log", 19000))
+        admin_port = int(address.read_text().strip().rsplit(":", 1)[1])
+
+        def update(index, line, expected):
+            return send_reload_update(*replicas[index], (line + "\n").encode("ascii"), expected.encode("ascii"))
+
+        def probe(label, left, right, status, ack=None):
+            states = [left, right]
+            for query, state in zip(queries, states):
+                if state != "offline":
+                    check_readiness_metrics(query, "exact", state)
+            healthy = wait_for_health(admin_port, states.count("ready"))
+            before = authz_request_counts(admin_port)
+            arrived = upstream.requests
+            for _ in range(8):
+                verify_request(upstream, label, status, headers={**HEADERS, "x-authenticated-user": "bob"},
+                               user="alice" if status == 200 else None,
+                               upstream_authorization=False if status == 200 else None)
+            after = authz_request_counts(admin_port)
+            checks = [after[p] - before[p] for p in ports]
+            if (sum(checks) != (8 if healthy else 0)
+                    or any((n > 0) != (s == "ready") for n, s in zip(checks, states))):
+                raise AssertionError(f"{label}: unexpected gRPC routing {checks} for {states}")
+            cases.append({"case": label, "replica_states": states, "authorization_checks": checks,
+                          "healthy_authz_endpoints": healthy, "requests": 8, "http": status,
+                          "upstream_requests": upstream.requests - arrived, **({"snapshot_ack": ack} if ack else {})})
+
+        probe("neither restored replica has the announced release", "behind", "behind", 503)
+        probe("the first committed grant carries all traffic", "ready", "behind", 200,
+              update(0, "1 acme=alice", "applied 1"))
+        probe("a divergent peer at the same revision receives no checks", "ready", "digest_mismatch", 200,
+              update(1, "1 empty", "applied 1"))
+        probe("an unconfirmed repair stays outside the pool", "ready", "ahead", 200,
+              update(1, "2 acme=alice", "applied 2"))
+        probe("both confirmed replicas handle verified identities", "ready", "ready", 200,
+              update(1, f"ready-identity 2 {grant}", "ready 2"))
+        peer = replicas[1][0]
+        peer.stdin.close()
+        if peer.wait(timeout=5) != 0:
+            raise AssertionError("replica failed to release its checkpoint")
+        probe("the surviving grant handles all checks while its peer is offline", "ready", "offline", 200)
+        replicas[1] = start(1, 2, grant)
+        probe("the restarted peer rejoins with its confirmed checkpoint", "ready", "ready", 200)
+        probe("withdrawing the first grant transfers all checks to its peer", "behind", "ready", 200,
+              update(0, f"ready-identity 3 {revoke}", "waiting 1"))
+        # Withdraw every old grant before serving a stricter policy.
+        probe("the revocation barrier stops both old grants", "behind", "behind", 503,
+              update(1, f"ready-identity 3 {revoke}", "waiting 2"))
+        probe("a grant at the revocation revision cannot reopen traffic", "digest_mismatch", "behind", 503,
+              update(0, "3 acme=alice", "applied 3"))
+        probe("only the confirmed revocation handles requests", "digest_mismatch", "ready", 403,
+              update(1, "3 empty", "applied 3"))
+        probe("a conflicting target cannot return a divergent grant to service", "digest_mismatch", "ready", 403,
+              update(0, f"ready-identity 3 {grant}", "target-conflict 3"))
+        probe("the healthy replica enforces revocation during repair", "behind", "ready", 403,
+              update(0, f"ready-identity 4 {revoke}", "waiting 3"))
+        probe("both replicas enforce revocation after repair", "ready", "ready", 403,
+              update(0, "4 empty", "applied 4"))
+        probe("an unconfirmed successor leaves the repaired replica serving", "ready", "ahead", 403,
+              update(1, "4 empty", "applied 4"))
+        probe("both replicas converge on the same confirmed revocation", "ready", "ready", 403,
+              update(1, f"ready-identity 4 {revoke}", "ready 4"))
     return cases
 
 
@@ -2492,6 +2622,7 @@ def verify(args, tmp, upstream):
     cases.extend(verify_versioned_reload(args, tmp, upstream, envoy))
     cases.extend(verify_checkpoint(args, tmp, upstream, envoy))
     cases.extend(verify_checkpoint_readiness(args, tmp, upstream, envoy))
+    cases.extend(verify_checkpoint_rollout(args, tmp, upstream, envoy))
     cases.extend(verify_metrics(args, tmp, upstream, envoy))
     cases.extend(verify_credentials(args, tmp, envoy))
     cases.extend(verify_problem_details(args, tmp, upstream, envoy))
@@ -2565,12 +2696,16 @@ def main():
                         help="run only paired benchmark rounds, alternating which mode runs first")
     parser.add_argument("--capacity-rounds", type=int, default=0,
                         help="run only multi-replica saturation and recovery checks this many times")
+    parser.add_argument("--rollout-rounds", type=int, default=0,
+                        help="repeat only the two-replica checkpoint rollout")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--demo", action="store_true",
                         help="exercise tenant isolation, identity forwarding and outage handling only")
     args = parser.parse_args()
-    if args.demo and (args.samples or args.capacity_rounds or args.benchmark_rounds):
-        parser.error("--demo runs separately from capacity checks and benchmarks")
+    if args.demo and (args.samples or args.capacity_rounds or args.benchmark_rounds or args.rollout_rounds):
+        parser.error("--demo runs separately from rollout, capacity and benchmark checks")
+    if args.rollout_rounds < 0 or (args.rollout_rounds and (args.samples or args.benchmark_rounds or args.capacity_rounds)):
+        parser.error("rollout rounds must be nonnegative and run separately")
     if args.samples < 0 or args.concurrency < 1:
         parser.error("samples must be nonnegative and concurrency positive")
     if args.capacity_rounds < 0 or (args.capacity_rounds and (args.samples or args.benchmark_rounds)):
@@ -2582,12 +2717,13 @@ def main():
         with business_upstream(19002, Upstream) as upstream:
             if args.demo:
                 cases, measurements = verify_demo(args, Path(tmp), upstream), {}
-            elif args.capacity_rounds:
+            elif args.capacity_rounds or args.rollout_rounds:
+                run_round = verify_checkpoint_rollout if args.rollout_rounds else verify_shared_capacity
                 cases, measurements = [], {}
-                for n in range(1, args.capacity_rounds + 1):
+                for n in range(1, (args.capacity_rounds or args.rollout_rounds) + 1):
                     directory = Path(tmp) / str(n)
                     directory.mkdir()
-                    results = verify_shared_capacity(args, directory, upstream, envoy_command(args))
+                    results = run_round(args, directory, upstream, envoy_command(args))
                     cases.extend({**case, "round": n} for case in results)
             elif args.benchmark_rounds:
                 cases, measurements = [], benchmark_rounds(args, Path(tmp))
@@ -2610,6 +2746,8 @@ def main():
         report["reproduce"] += f" --benchmark-rounds {args.benchmark_rounds}"
     if args.capacity_rounds:
         report["reproduce"] += f" --capacity-rounds {args.capacity_rounds}"
+    if args.rollout_rounds:
+        report["reproduce"] += f" --rollout-rounds {args.rollout_rounds}"
     if args.output:
         args.output.write_text(json.dumps(report, ensure_ascii=False) + "\n")
     for case in cases:

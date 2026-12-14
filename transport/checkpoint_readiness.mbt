@@ -25,6 +25,52 @@ pub struct CheckpointReadinessSnapshot {
 }
 
 ///|
+/// A higher revision meets a minimum target but exceeds an exact target.
+#derive(Debug, Eq)
+pub(all) enum CheckpointReadinessState {
+  TargetSatisfied
+  BehindTarget
+  AheadOfTarget
+  DigestMismatch
+}
+
+///|
+/// Explain the gate's decision without hashing or disclosing the payload.
+pub fn CheckpointReadinessSnapshot::state(
+  self : CheckpointReadinessSnapshot,
+) -> CheckpointReadinessState {
+  if self.ready {
+    TargetSatisfied
+  } else if self.installed < self.minimum {
+    BehindTarget
+  } else if self.installed > self.minimum {
+    AheadOfTarget
+  } else {
+    DigestMismatch
+  }
+}
+
+///|
+/// Emit one active state and explicit zeros for all other states.
+/// The label set is independent of the revision and policy contents.
+pub fn CheckpointReadinessSnapshot::prometheus_text(
+  self : CheckpointReadinessSnapshot,
+) -> String {
+  let mode = if self.exact_identity is Some(_) { "exact" } else { "minimum" }
+  let state = self.state()
+  let active = value => if state == value { 1 } else { 0 }
+  (
+    $|# HELP envoy_ext_authz_checkpoint_readiness Current checkpoint readiness state for the configured target mode.
+    $|# TYPE envoy_ext_authz_checkpoint_readiness gauge
+    $|envoy_ext_authz_checkpoint_readiness{mode="\{mode}",state="ready"} \{active(TargetSatisfied)}
+    $|envoy_ext_authz_checkpoint_readiness{mode="\{mode}",state="behind"} \{active(BehindTarget)}
+    $|envoy_ext_authz_checkpoint_readiness{mode="\{mode}",state="ahead"} \{active(AheadOfTarget)}
+    $|envoy_ext_authz_checkpoint_readiness{mode="\{mode}",state="digest_mismatch"} \{active(DigestMismatch)}
+    $|
+  )
+}
+
+///|
 fn RevisionGate::refresh(
   self : RevisionGate,
   installed : PolicySnapshot,

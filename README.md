@@ -17,7 +17,7 @@ python3 verification/run.py --demo --output _build/tenant-demo.json
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.53` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.53 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.53` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.54` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.54 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.54` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -665,6 +665,24 @@ moon run examples/server --target native -- reload-checkpoint order-checkpoint 1
 
 重启时需要重新指定目标。`--require-identity` 单独校验启动快照，`--ready-at-identity` 控制接流，写入权限仍由发布通道和写入规则控制。[精确匹配测试](transport/checkpoint_identity_readiness_wbtest.mbt) · [Envoy 联调结果](verification/checkpoint-identity-readiness-results.json)
 
+### 验证双副本发布与撤权
+
+`reload-checkpoint` 默认在回环端口 19001 提供 gRPC 服务。同机运行两个进程时，分别使用独立的检查点目录和端口。例如，第一个进程指定 `19206 --grpc-port 19201`，第二个指定 `19207 --grpc-port 19202`。查询端口可省略，启用时必须与该进程的 gRPC 端口不同。
+
+下面的命令启动两个 MoonBit 鉴权进程、一个 Envoy 和一个测试上游。脚本使用 19000 和 19002 作为网关与上游端口，使用 19201、19202 提供鉴权服务，使用 19206、19207 查询各副本的指标。
+
+```sh
+moon build --target native --release examples/server
+python3 verification/run.py --rollout-rounds 5 --output checkpoint-rollout.json
+```
+
+每轮经过 16 个阶段，每阶段在健康检查收敛后发送 8 次订单请求。脚本读取 Envoy 的逐端点 `rq_total` 增量，核对每个副本实际收到的鉴权请求数，并检查上游收到的身份和请求数。
+
+- **滚动发布**。一台副本落后、摘要不符或离线时，另一台已就绪副本处理全部请求。重启的副本从自己的检查点恢复，匹配发布目标后重新接流。
+- **撤权**。只要仍有一个副本按旧授权接流，Alice 就可能继续读到订单。示例先向两个副本下发撤权目标，等旧授权全部退出，再提交撤权策略。没有就绪副本期间请求返回 503。第一台副本安装正确的撤权策略后，请求返回 403。此流程不会取消已经进入策略的请求。
+
+在 Envoy 1.40.2 上连续运行 5 轮，640 次请求中有 280 次成功到达上游，240 次返回 403，120 次返回 503。未就绪和离线副本收到的鉴权请求数均为 0。统计覆盖各阶段健康检查收敛后的请求，不含状态切换过程中的流量。[五轮逐端点数据](verification/checkpoint-rollout-rounds.json) · [完整联调报告](verification/checkpoint-rollout-results.json)
+
 ### 统一限制运行中的策略更新
 
 多个发布程序共用一个鉴权服务时，可以在服务启动时指定 `write_policy`，让所有发布者都遵守同一条规则。比如第 4 版已撤销 Alice 的权限，旧脚本直接提交 `5 acme=alice` 时，以下配置会返回 `identity-required 4`，保留撤权结果。
@@ -684,7 +702,7 @@ moon run examples/server --target native -- reload-checkpoint order-checkpoint 1
 
 调用 `save_if_newer` 或 `apply` 时，用 `expected_revision` 或 `expected_identity` 传入生成候选策略时采用的基准。缺少必要基准或禁止写入时，SDK 分别抛出 `MissingBaseRevision`、`MissingBaseIdentity` 或 `ReadOnlyCheckpoint`。服务在编译前拒绝这些请求，在写锁内核对基准值。两种要求基准的模式都会拒绝同版本不同原文的更新，即使调用者省略了 `reject_conflicts`。
 
-命令行参数按 `[查询端口] [--strict-revisions] [--write-policy 模式] [--max-updates 上限] [--queue-timeout-ms 毫秒数] [--ready-at-revision 接流版本 | --ready-at-identity 版本 摘要] [启动校验条件]` 排列。启动校验核对磁盘快照，写入规则约束运行期间的更新。发布通道仍需限制访问，读取摘要的权限与发布权限应分开管理。[写入规则与重启联调结果](verification/checkpoint-write-policy-results.json)
+命令行参数按 `[查询端口] [--grpc-port gRPC端口] [--strict-revisions] [--write-policy 模式] [--max-updates 上限] [--queue-timeout-ms 毫秒数] [--ready-at-revision 接流版本 | --ready-at-identity 版本 摘要] [启动校验条件]` 排列。启动校验核对磁盘快照，写入规则约束运行期间的更新。发布通道仍需限制访问，读取摘要的权限与发布权限应分开管理。[写入规则与重启联调结果](verification/checkpoint-write-policy-results.json)
 
 ### 限制同时处理的策略更新
 
@@ -736,6 +754,16 @@ moon run examples/server --target native -- reload-checkpoint order-checkpoint 1
 | `envoy_ext_authz_checkpoint_updates_in_flight` | 正在编译、排队或提交的更新数。 |
 | `envoy_ext_authz_checkpoint_updates_in_flight_peak` | 本次打开检查点以来的并发更新峰值。 |
 | `envoy_ext_authz_checkpoint_updates_total` | 按 `outcome` 累计已结束的更新，每次调用只记一个结果。 |
+| `envoy_ext_authz_checkpoint_readiness` | 启用自动接流条件时，按 `mode` 和 `state` 输出四条序列，当前状态为 1，其余为 0。 |
+
+调用 `live.revision_readiness()` 获取快照后，使用 `state()` 诊断副本状态，使用 `prometheus_text()` 导出就绪指标。最低版本模式为 `minimum`，精确匹配模式为 `exact`。未启用自动接流时，示例省略这组指标。
+
+| SDK 状态 | 指标中的 `state` | 含义 |
+|---|---|---|
+| `TargetSatisfied` | `ready` | 已满足接流条件。最低版本模式下，更高版本也满足条件。 |
+| `BehindTarget` | `behind` | 已安装版本低于目标版本。 |
+| `AheadOfTarget` | `ahead` | 已安装版本高于精确目标，等待部署程序确认新版本。 |
+| `DigestMismatch` | `digest_mismatch` | 版本相同，策略摘要与精确目标不符。 |
 
 计数器区分成功提交 `applied`、重复版本 `current`、过期版本 `stale` 和版本冲突 `conflict`。缺少基准会计入 `revision_required` 或 `identity_required`，基准不符会计入 `revision_mismatch` 或 `identity_mismatch`。其余结果为只读拒绝 `read_only`、停止发布后拒绝更新 `drain_rejected`、并发满额 `overloaded`、等待写锁超时 `queue_timeout`、候选过大或编译失败 `invalid_candidate`、存储失败 `store_error` 和任务取消 `cancelled`。
 

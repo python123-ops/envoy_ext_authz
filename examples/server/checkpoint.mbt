@@ -1,6 +1,7 @@
 ///|
 priv struct CheckpointOptions {
   port : Int32?
+  grpc_port : Int32
   reject_conflicts : Bool
   write_policy : @transport.CheckpointWritePolicy
   max_concurrent_updates : Int32?
@@ -77,12 +78,22 @@ fn checkpoint_options(args : ArrayView[String]) -> CheckpointOptions raise {
       fail("Expected revision, identity or read-only")
     _ => (policy_args, AllowUnconditional)
   }
-  let (port, reject_conflicts) = match prefix {
-    [.. ports, "--strict-revisions"] => (revision_port_arg(ports), true)
-    _ => (revision_port_arg(prefix), false)
+  let (ports, reject_conflicts) = match prefix {
+    [.. ports, "--strict-revisions"] => (ports, true)
+    _ => (prefix, false)
   }
+  let (query_args, grpc_port) = match ports {
+    [.. rest, "--grpc-port", value] => {
+      let number = parse_readiness_port(value)
+      guard number.to_string() == value else { fail("Invalid gRPC port") }
+      (rest, number)
+    }
+    _ => (ports, 19001)
+  }
+  let port = revision_port_arg(query_args, grpc_port~)
   {
     port,
+    grpc_port,
     reject_conflicts,
     write_policy,
     max_concurrent_updates,
@@ -176,6 +187,7 @@ async fn serve_checkpoint_orders(
 ) -> Unit {
   let {
     port,
+    grpc_port,
     reject_conflicts,
     write_policy,
     max_concurrent_updates,
@@ -192,7 +204,7 @@ async fn serve_checkpoint_orders(
         port,
         () => live.current_revision(),
         [
-          () => live.server.serve(host="127.0.0.1", port=19001),
+          () => live.server.serve(host="127.0.0.1", port=grpc_port),
           () => {
             read_snapshot_lines(@stdio.stdin, line => {
               let result = checkpoint_reply(live, line, reject_conflicts~) catch {

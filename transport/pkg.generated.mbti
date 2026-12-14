@@ -142,6 +142,16 @@ pub struct CheckpointReadinessSnapshot {
   exact_identity : PolicyIdentity?
   ready : Bool
 }
+pub fn CheckpointReadinessSnapshot::prometheus_text(Self) -> String
+pub fn CheckpointReadinessSnapshot::state(Self) -> CheckpointReadinessState
+
+#derive(Eq, @debug.Debug)
+pub(all) enum CheckpointReadinessState {
+  TargetSatisfied
+  BehindTarget
+  AheadOfTarget
+  DigestMismatch
+}
 
 #derive(Eq, @debug.Debug)
 pub(all) enum CheckpointRequirement {

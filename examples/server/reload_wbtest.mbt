@@ -140,6 +140,22 @@ test "exact readiness and startup identities can target different policy revisio
 }
 
 ///|
+test "checkpoint replicas can use distinct query and gRPC ports" {
+  assert_eq(checkpoint_options([]).grpc_port, 19001)
+  let options = checkpoint_options([
+    "19001", "--grpc-port", "65535", "--strict-revisions", "--ready-at-revision",
+    "2",
+  ])
+  assert_eq(options.port, Some(19001))
+  assert_eq(options.grpc_port, 65535)
+  assert_true(options.reject_conflicts)
+  assert_eq(options.ready_at_revision, Some(2UL))
+  let alone = checkpoint_options(["--grpc-port", "1"])
+  assert_eq(alone.grpc_port, 1)
+  assert_true(alone.port is None)
+}
+
+///|
 test "invalid or ambiguous checkpoint requirements never fall back to unguarded startup" {
   let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   for
@@ -187,6 +203,14 @@ test "invalid or ambiguous checkpoint requirements never fall back to unguarded 
       ["--min-revision", "2", "--require-identity", "3", digest],
       ["--min-revision", "3", "--min-revision", "1"],
       ["19001", "--min-revision", "3"],
+      ["--grpc-port"],
+      ["--grpc-port", "0"],
+      ["--grpc-port", "019001"],
+      ["--grpc-port", "65536"],
+      ["--grpc-port", "-1"],
+      ["--grpc-port", "19003", "--grpc-port", "19004"],
+      ["19003", "--grpc-port", "19003"],
+      ["--strict-revisions", "--grpc-port", "19003"],
     ] {
     let rejected = try {
       ignore(checkpoint_options(args[:]))

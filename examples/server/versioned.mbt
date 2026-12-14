@@ -49,12 +49,15 @@ fn apply_versioned_snapshot(
 }
 
 ///|
-fn revision_port_arg(args : ArrayView[String]) -> Int32? raise {
+fn revision_port_arg(
+  args : ArrayView[String],
+  grpc_port~ : Int32 = 19001,
+) -> Int32? raise {
   match args {
     [] => None
     [value] => {
       let port = parse_readiness_port(value)
-      guard port != 19001 else {
+      guard port != grpc_port else {
         fail("Revision port must differ from the authorization port")
       }
       Some(port)
@@ -84,7 +87,14 @@ async fn run_versioned_listener(
         }
       }
       if metrics is Some(snapshot) {
-        routes["/metrics"] = () => snapshot().prometheus_text()
+        routes["/metrics"] = () => {
+          let updates = snapshot().prometheus_text()
+          if readiness is Some(read) && read() is Some(gate) {
+            updates + gate.prometheus_text()
+          } else {
+            updates
+          }
+        }
       }
       if readiness is Some(read) {
         routes["/checkpoint-readiness"] = () => {
