@@ -77,10 +77,20 @@ pub(all) suberror CheckpointUpdateLimitError {
 }
 
 ///|
+/// The queue timeout is measured in milliseconds, only while waiting for the
+/// writer lock. A timed-out update never starts a file commit.
+#derive(Debug)
+pub(all) suberror CheckpointQueueError {
+  InvalidUpdateQueueTimeout(Int32)
+  UpdateQueueTimeout(Int32)
+}
+
+///|
 /// An exclusive, process-restart checkpoint in a trusted local directory.
 pub struct CheckpointStore {
   priv write_policy : CheckpointWritePolicy
   priv max_concurrent_updates : Int32?
+  priv update_queue_timeout_ms : Int32?
   priv mut metrics : CheckpointMetricsSnapshot
   priv snapshot_path : String
   priv pending_path : String
@@ -158,9 +168,13 @@ async fn acquire_checkpoint_store(
   write_policy~ : CheckpointWritePolicy,
   requirement? : CheckpointRequirement,
   max_concurrent_updates? : Int32,
+  update_queue_timeout_ms? : Int32,
 ) -> CheckpointStore {
   if max_concurrent_updates is Some(limit) && limit <= 0 {
     raise InvalidUpdateLimit(limit)
+  }
+  if update_queue_timeout_ms is Some(ms) && ms <= 0 {
+    raise InvalidUpdateQueueTimeout(ms)
   }
   guard !directory.is_empty() &&
     !directory.contains("\u0000") &&
@@ -209,8 +223,9 @@ async fn acquire_checkpoint_store(
   let store = {
     write_policy,
     max_concurrent_updates,
+    update_queue_timeout_ms,
     metrics: CheckpointMetricsSnapshot::new(
-      write_policy, max_concurrent_updates,
+      write_policy, max_concurrent_updates, update_queue_timeout_ms,
     ),
     snapshot_path,
     pending_path,
@@ -228,11 +243,13 @@ async fn acquire_checkpoint_store(
 /// lock until close. An existing snapshot always causes initialization to fail.
 /// The write policy applies to subsequent saves on the returned handle.
 /// Set max_concurrent_updates to bound active and queued saves together.
+/// Set update_queue_timeout_ms to limit only the wait for the writer lock.
 pub async fn CheckpointStore::initialize(
   directory : String,
   initial : PolicySnapshot,
   write_policy~ : CheckpointWritePolicy = AllowUnconditional,
   max_concurrent_updates? : Int32,
+  update_queue_timeout_ms? : Int32,
 ) -> CheckpointStore {
   @async.protect_from_cancel(() => {
     acquire_checkpoint_store(
@@ -240,6 +257,7 @@ pub async fn CheckpointStore::initialize(
       Some(initial),
       write_policy~,
       max_concurrent_updates?,
+      update_queue_timeout_ms?,
     )
   })
 }
@@ -250,11 +268,13 @@ pub async fn CheckpointStore::initialize(
 /// reject an outdated or unexpected snapshot before releasing it to callers.
 /// Set write_policy on every open. It is independent of the saved policy bytes.
 /// The optional positive update limit applies only to this handle.
+/// A positive update_queue_timeout_ms bounds lock waits on subsequent saves.
 pub async fn CheckpointStore::open(
   directory : String,
   requirement? : CheckpointRequirement,
   write_policy~ : CheckpointWritePolicy = AllowUnconditional,
   max_concurrent_updates? : Int32,
+  update_queue_timeout_ms? : Int32,
 ) -> CheckpointStore {
   @async.protect_from_cancel(() => {
     acquire_checkpoint_store(
@@ -263,6 +283,7 @@ pub async fn CheckpointStore::open(
       write_policy~,
       requirement?,
       max_concurrent_updates?,
+      update_queue_timeout_ms?,
     )
   })
 }
@@ -411,8 +432,37 @@ async fn CheckpointStore::try_commit(
   expected_identity : PolicyIdentity?,
   on_commit : () -> Unit,
 ) -> PolicyUpdate {
-  self.mutex.acquire()
-  defer self.mutex.release()
+  let mut acquired = self.mutex.try_acquire()
+  // A lock handoff can race the timer or caller cancellation. Keep ownership
+  // visible to this outer scope even when the timed wait returns None.
+  defer (if acquired { self.mutex.release() })
+  if !acquired {
+    self.metrics = { ..self.metrics, queued: self.metrics.queued + 1UL, }
+    defer {
+      self.metrics = { ..self.metrics, queued: self.metrics.queued - 1UL, }
+    }
+    match self.update_queue_timeout_ms {
+      None => {
+        self.mutex.acquire()
+        acquired = true
+      }
+      Some(ms) => {
+        let started = @bench.monotonic_clock_start()
+        let result = @async.with_timeout_opt(ms, () => {
+          self.mutex.acquire()
+          acquired = true
+        })
+        // A busy event loop can deliver the lock before an overdue timer.
+        if @async.is_being_cancelled() {
+          @async.pause()
+        }
+        guard result is Some(_) &&
+          @bench.monotonic_clock_end(started) < ms.to_double() * 1000.0 else {
+          raise UpdateQueueTimeout(ms)
+        }
+      }
+    }
+  }
   // The mutex can hand off ownership to an already cancelled waiter.
   // Deliver that cancellation before entering the protected file commit.
   if @async.is_being_cancelled() {

@@ -4,7 +4,20 @@ priv struct CheckpointOptions {
   reject_conflicts : Bool
   write_policy : @transport.CheckpointWritePolicy
   max_concurrent_updates : Int32?
+  update_queue_timeout_ms : Int32?
   requirement : @transport.CheckpointRequirement?
+}
+
+///|
+fn positive_checkpoint_option(value : String) -> Int32 raise {
+  guard value.length() > 0 && value.length() <= 10 else {
+    fail("Expected a positive decimal checkpoint option")
+  }
+  let number = @string.parse_int(value, radix=10)
+  guard number > 0 && number.to_string() == value else {
+    fail("Expected a positive decimal checkpoint option")
+  }
+  number
 }
 
 ///|
@@ -25,18 +38,15 @@ fn checkpoint_options(args : ArrayView[String]) -> CheckpointOptions raise {
     }
     _ => (args, None)
   }
-  let (policy_args, max_concurrent_updates) = match remaining {
-    [.. rest, "--max-updates", value] => {
-      guard value.length() > 0 && value.length() <= 10 else {
-        fail("Expected a positive decimal update limit")
-      }
-      let limit = @string.parse_int(value, radix=10)
-      guard limit > 0 && limit.to_string() == value else {
-        fail("Expected a positive decimal update limit")
-      }
-      (rest, Some(limit))
-    }
+  let (limit_args, update_queue_timeout_ms) = match remaining {
+    [.. rest, "--queue-timeout-ms", value] =>
+      (rest, Some(positive_checkpoint_option(value)))
     _ => (remaining, None)
+  }
+  let (policy_args, max_concurrent_updates) = match limit_args {
+    [.. rest, "--max-updates", value] =>
+      (rest, Some(positive_checkpoint_option(value)))
+    _ => (limit_args, None)
   }
   let (prefix, write_policy) : (
     ArrayView[String],
@@ -53,7 +63,14 @@ fn checkpoint_options(args : ArrayView[String]) -> CheckpointOptions raise {
     [.. ports, "--strict-revisions"] => (revision_port_arg(ports), true)
     _ => (revision_port_arg(prefix), false)
   }
-  { port, reject_conflicts, write_policy, max_concurrent_updates, requirement, }
+  {
+    port,
+    reject_conflicts,
+    write_policy,
+    max_concurrent_updates,
+    update_queue_timeout_ms,
+    requirement,
+  }
 }
 
 ///|
@@ -102,6 +119,7 @@ async fn serve_checkpoint_orders(
     reject_conflicts,
     write_policy,
     max_concurrent_updates,
+    update_queue_timeout_ms,
     requirement,
   } = options
   @transport.with_checkpoint_server(
@@ -119,6 +137,7 @@ async fn serve_checkpoint_orders(
                 apply_checkpoint_line(live, line, reject_conflicts~),
               ) catch {
                 @transport.UpdateLimitReached(_) => "overloaded"
+                @transport.UpdateQueueTimeout(_) => "queue-timeout"
                 @transport.MissingBaseRevision => "revision-required"
                 @transport.MissingBaseIdentity => "identity-required"
                 @transport.ReadOnlyCheckpoint => "read-only"
@@ -140,5 +159,6 @@ async fn serve_checkpoint_orders(
     requirement?,
     write_policy~,
     max_concurrent_updates?,
+    update_queue_timeout_ms?,
   )
 }

@@ -3,7 +3,10 @@
 pub struct CheckpointMetricsSnapshot {
   write_policy : CheckpointWritePolicy
   max_concurrent_updates : Int32?
+  update_queue_timeout_ms : Int32?
   in_flight : UInt64
+  queued : UInt64
+  queue_timeout : UInt64
   peak_in_flight : UInt64
   overloaded : UInt64
   applied : UInt64
@@ -24,11 +27,15 @@ pub struct CheckpointMetricsSnapshot {
 fn CheckpointMetricsSnapshot::new(
   write_policy : CheckpointWritePolicy,
   max_concurrent_updates : Int32?,
+  update_queue_timeout_ms : Int32?,
 ) -> CheckpointMetricsSnapshot {
   {
     write_policy,
     max_concurrent_updates,
+    update_queue_timeout_ms,
     in_flight: 0UL,
+    queued: 0UL,
+    queue_timeout: 0UL,
     peak_in_flight: 0UL,
     overloaded: 0UL,
     applied: 0UL,
@@ -69,6 +76,7 @@ fn CheckpointStore::record_update_error(
 ) -> Unit {
   let s = self.metrics
   self.metrics = match err {
+    UpdateQueueTimeout(_) => { ..s, queue_timeout: s.queue_timeout + 1UL, }
     UpdateLimitReached(_) => { ..s, overloaded: s.overloaded + 1UL, }
     MissingBaseRevision =>
       { ..s, revision_required: s.revision_required + 1UL, }
@@ -98,6 +106,7 @@ pub fn CheckpointMetricsSnapshot::prometheus_text(
     ReadOnly => "read_only"
   }
   let limit = self.max_concurrent_updates.unwrap_or(0)
+  let timeout = self.update_queue_timeout_ms.unwrap_or(0)
   (
     $|# HELP envoy_ext_authz_checkpoint_updates_total Completed checkpoint update attempts by outcome.
     $|# TYPE envoy_ext_authz_checkpoint_updates_total counter
@@ -114,6 +123,13 @@ pub fn CheckpointMetricsSnapshot::prometheus_text(
     $|envoy_ext_authz_checkpoint_updates_total{outcome="store_error"} \{self.store_error}
     $|envoy_ext_authz_checkpoint_updates_total{outcome="cancelled"} \{self.cancelled}
     $|envoy_ext_authz_checkpoint_updates_total{outcome="overloaded"} \{self.overloaded}
+    $|envoy_ext_authz_checkpoint_updates_total{outcome="queue_timeout"} \{self.queue_timeout}
+    $|# HELP envoy_ext_authz_checkpoint_updates_queued Updates waiting for the checkpoint writer lock.
+    $|# TYPE envoy_ext_authz_checkpoint_updates_queued gauge
+    $|envoy_ext_authz_checkpoint_updates_queued \{self.queued}
+    $|# HELP envoy_ext_authz_checkpoint_queue_timeout_ms Writer lock wait limit in milliseconds, or zero when unlimited.
+    $|# TYPE envoy_ext_authz_checkpoint_queue_timeout_ms gauge
+    $|envoy_ext_authz_checkpoint_queue_timeout_ms \{timeout}
     $|# HELP envoy_ext_authz_checkpoint_updates_in_flight Updates compiling, queued or committing.
     $|# TYPE envoy_ext_authz_checkpoint_updates_in_flight gauge
     $|envoy_ext_authz_checkpoint_updates_in_flight \{self.in_flight}

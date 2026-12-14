@@ -96,10 +96,33 @@ test "checkpoint update limits compose with publication and recovery options" {
 }
 
 ///|
+test "checkpoint queue timeout composes with the limit and startup guard" {
+  let options = checkpoint_options([
+    "19006", "--strict-revisions", "--write-policy", "revision", "--max-updates",
+    "4", "--queue-timeout-ms", "250", "--min-revision", "2",
+  ])
+  assert_true(options.update_queue_timeout_ms is Some(250))
+  assert_true(options.max_concurrent_updates is Some(4))
+  assert_true(options.requirement is Some(MinimumRevision(2UL)))
+  assert_true(options.write_policy is RequireBaseRevision)
+  assert_true(checkpoint_options([]).update_queue_timeout_ms is None)
+  assert_true(
+    checkpoint_options(["--queue-timeout-ms", "2147483647"]).update_queue_timeout_ms
+    is Some(2147483647),
+  )
+}
+
+///|
 test "invalid or ambiguous checkpoint requirements never fall back to unguarded startup" {
   let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   for
     args in [
+      ["--queue-timeout-ms"],
+      ["--queue-timeout-ms", "0"],
+      ["--queue-timeout-ms", "-1"],
+      ["--queue-timeout-ms", "01"],
+      ["--queue-timeout-ms", "2147483648"],
+      ["--queue-timeout-ms", "1", "--queue-timeout-ms", "2"],
       ["--max-updates"],
       ["--max-updates", "0"],
       ["--max-updates", "-1"],

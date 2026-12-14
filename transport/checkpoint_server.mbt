@@ -63,12 +63,14 @@ async fn[T, R] with_checkpoint(
   requirement? : CheckpointRequirement,
   write_policy~ : CheckpointWritePolicy,
   max_concurrent_updates? : Int32,
+  update_queue_timeout_ms? : Int32,
 ) -> R {
   let store = CheckpointStore::open(
     directory,
     requirement?,
     write_policy~,
     max_concurrent_updates?,
+    update_queue_timeout_ms?,
   )
   defer store.close()
   let initial = store.current()
@@ -82,6 +84,7 @@ async fn[T, R] with_checkpoint(
 /// The write policy applies to all calls to apply within this callback.
 /// Run the listener and update tasks within the callback's lifetime.
 /// max_concurrent_updates includes compiling, queued and committing updates.
+/// update_queue_timeout_ms bounds only the wait after compilation.
 pub async fn[R] with_checkpoint_server(
   directory : String,
   build : (Bytes) -> @authz.Service raise,
@@ -89,6 +92,7 @@ pub async fn[R] with_checkpoint_server(
   requirement? : CheckpointRequirement,
   write_policy~ : CheckpointWritePolicy = AllowUnconditional,
   max_concurrent_updates? : Int32,
+  update_queue_timeout_ms? : Int32,
   readiness? : Readiness,
 ) -> R {
   with_checkpoint(
@@ -99,6 +103,7 @@ pub async fn[R] with_checkpoint_server(
     requirement?,
     write_policy~,
     max_concurrent_updates?,
+    update_queue_timeout_ms?,
   )
 }
 
@@ -106,6 +111,7 @@ pub async fn[R] with_checkpoint_server(
 /// Restore an asynchronous authorization service and keep admission limits
 /// shared across all subsequent checkpoint updates.
 /// max_concurrent_updates limits publications independently of check admission.
+/// update_queue_timeout_ms limits writer lock waits, independently of policy_timeout_ms.
 /// The optional startup requirement is checked before build and run.
 /// The write policy applies to all calls to apply within this callback.
 pub async fn[R] with_checkpoint_async_server(
@@ -115,6 +121,7 @@ pub async fn[R] with_checkpoint_async_server(
   requirement? : CheckpointRequirement,
   write_policy~ : CheckpointWritePolicy = AllowUnconditional,
   max_concurrent_updates? : Int32,
+  update_queue_timeout_ms? : Int32,
   readiness? : Readiness,
   policy_timeout_ms~ : Int32 = default_policy_timeout_ms,
   max_in_flight~ : Int32 = default_max_in_flight,
@@ -137,5 +144,6 @@ pub async fn[R] with_checkpoint_async_server(
     requirement?,
     write_policy~,
     max_concurrent_updates?,
+    update_queue_timeout_ms?,
   )
 }

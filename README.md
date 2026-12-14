@@ -17,7 +17,7 @@ python3 verification/run.py --demo --output _build/tenant-demo.json
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.49` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.49 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.49` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.50` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.50 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.50` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -651,7 +651,7 @@ moon run examples/server --target native -- reload-checkpoint order-checkpoint 1
 
 调用 `save_if_newer` 或 `apply` 时，用 `expected_revision` 或 `expected_identity` 传入生成候选策略时采用的基准。缺少必要基准或禁止写入时，SDK 分别抛出 `MissingBaseRevision`、`MissingBaseIdentity` 或 `ReadOnlyCheckpoint`。服务在编译前拒绝这些请求，在写锁内核对基准值。两种要求基准的模式都会拒绝同版本不同原文的更新，即使调用者省略了 `reject_conflicts`。
 
-命令行参数按 `[查询端口] [--strict-revisions] [--write-policy 模式] [--max-updates 上限] [启动校验条件]` 排列。启动校验核对磁盘快照，写入规则约束运行期间的更新。发布通道仍需限制访问，读取摘要的权限与发布权限应分开管理。[写入规则与重启联调结果](verification/checkpoint-write-policy-results.json)
+命令行参数按 `[查询端口] [--strict-revisions] [--write-policy 模式] [--max-updates 上限] [--queue-timeout-ms 毫秒数] [启动校验条件]` 排列。启动校验核对磁盘快照，写入规则约束运行期间的更新。发布通道仍需限制访问，读取摘要的权限与发布权限应分开管理。[写入规则与重启联调结果](verification/checkpoint-write-policy-results.json)
 
 ### 限制同时处理的策略更新
 
@@ -665,6 +665,18 @@ moon run examples/server --target native -- reload-checkpoint order-checkpoint 1
 
 订单示例按行串行处理标准输入，可用于核对配置、失败重试和指标。并发测试通过 SDK 同时发起更新，并用 gRPC 检查队列满时的鉴权结果。[并发与取消测试](transport/checkpoint_limit_wbtest.mbt) · [Envoy 联调结果](verification/checkpoint-update-limit-results.json)
 
+### 限制更新等待写锁的时间
+
+上述四个入口都接受 `update_queue_timeout_ms`，可单独设置，也可搭配并发上限。例如，下面的实例最多同时处理 4 个更新，每个更新最多等待写锁 250 毫秒。
+
+```sh
+moon run examples/server --target native -- reload-checkpoint order-checkpoint 19006 --write-policy identity --max-updates 4 --queue-timeout-ms 250
+```
+
+超时值必须是正整数，省略时一直等待写锁。每次打开检查点都要重新指定。计时从候选策略编译完成、发现写锁被占用时开始。即使事件循环繁忙，SDK 也会在拿到锁后核对实际等待时间。超过时限的更新返回 `UpdateQueueTimeout(ms)` 并释放并发名额，不会在稍后写入。重试时应携带原基准，以便发现等待期间其他发布者提交的变更。
+
+这个时限只覆盖排队。策略编译、已开始的文件提交和关闭实例所需的时间单独计算，调用方收到结果的时间可能晚于设定值。异步鉴权请求仍使用独立的 `policy_timeout_ms`。[写锁竞争与 gRPC 测试](transport/checkpoint_queue_wbtest.mbt) · [启动配置与 Envoy 联调结果](verification/checkpoint-queue-timeout-results.json)
+
 ### 查看副本的写入模式和更新结果
 
 给 `reload-checkpoint` 指定查询端口后，执行 `curl -fsS http://127.0.0.1:19006/metrics`。例如，部署时要求核对完整基准，采集结果中应出现 `envoy_ext_authz_checkpoint_write_policy{mode="identity"} 1`。即使还没有发布过更新，也能核对该副本的写入模式。
@@ -673,11 +685,13 @@ moon run examples/server --target native -- reload-checkpoint order-checkpoint 1
 |---|---|
 | `envoy_ext_authz_checkpoint_write_policy` | 当前模式的值为 1。`mode` 取 `unconditional`、`revision`、`identity` 或 `read_only`，表示实例的 `write_policy`。单次调用的冲突检测选项另行生效。 |
 | `envoy_ext_authz_checkpoint_update_limit` | 实例的并发更新上限。指标值 0 表示未配置上限。 |
+| `envoy_ext_authz_checkpoint_queue_timeout_ms` | 等待写锁的时限，单位为毫秒。指标值 0 表示未配置时限。 |
+| `envoy_ext_authz_checkpoint_updates_queued` | 正在等待写锁的更新数，已计入进行中的更新数。 |
 | `envoy_ext_authz_checkpoint_updates_in_flight` | 正在编译、排队或提交的更新数。 |
 | `envoy_ext_authz_checkpoint_updates_in_flight_peak` | 本次打开检查点以来的并发更新峰值。 |
 | `envoy_ext_authz_checkpoint_updates_total` | 按 `outcome` 累计已结束的更新，每次调用只记一个结果。 |
 
-计数器区分成功提交 `applied`、重复版本 `current`、过期版本 `stale` 和版本冲突 `conflict`。缺少基准会计入 `revision_required` 或 `identity_required`，基准不符会计入 `revision_mismatch` 或 `identity_mismatch`。其余结果为只读拒绝 `read_only`、并发满额 `overloaded`、候选过大或编译失败 `invalid_candidate`、存储失败 `store_error` 和任务取消 `cancelled`。
+计数器区分成功提交 `applied`、重复版本 `current`、过期版本 `stale` 和版本冲突 `conflict`。缺少基准会计入 `revision_required` 或 `identity_required`，基准不符会计入 `revision_mismatch` 或 `identity_mismatch`。其余结果为只读拒绝 `read_only`、并发满额 `overloaded`、等待写锁超时 `queue_timeout`、候选过大或编译失败 `invalid_candidate`、存储失败 `store_error` 和任务取消 `cancelled`。
 
 业务代码可以调用 `live.update_metrics()` 或 `store.update_metrics()` 获取快照，再用 `prometheus_text()` 导出。统计范围是当前实例的 `apply` 和 `save_if_newer` 调用。重新打开检查点后计数归零。启动恢复、指标查询和示例在调用 SDK 前拒绝的格式错误指令均不计入。指标不包含用户、策略原文、摘要、文件路径或版本号。核对发布内容仍用 `/checkpoint-identity`。[检查点指标与写入故障联调结果](verification/checkpoint-metrics-results.json)
 
