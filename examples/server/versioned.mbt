@@ -74,6 +74,7 @@ async fn run_versioned_listener(
   identity? : () -> @transport.PolicyIdentity,
   metrics? : () -> @transport.CheckpointMetricsSnapshot,
   readiness? : () -> @transport.CheckpointReadinessSnapshot?,
+  discarded? : () -> UInt64?,
 ) -> Unit {
   if port is Some(p) {
     tasks.push(() => {
@@ -88,7 +89,15 @@ async fn run_versioned_listener(
       }
       if metrics is Some(snapshot) {
         routes["/metrics"] = () => {
-          let updates = snapshot().prometheus_text()
+          let mut updates = snapshot().prometheus_text()
+          if discarded is Some(count) && count() is Some(n) {
+            updates += (
+              $|# HELP envoy_ext_authz_discarded_results_total Async policy results discarded after replacement or withdrawal.
+              $|# TYPE envoy_ext_authz_discarded_results_total counter
+              $|envoy_ext_authz_discarded_results_total \{n}
+              $|
+            )
+          }
           if readiness is Some(read) && read() is Some(gate) {
             updates + gate.prometheus_text()
           } else {

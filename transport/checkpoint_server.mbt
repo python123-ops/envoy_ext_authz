@@ -16,6 +16,14 @@ pub fn[T] CheckpointServer::current_revision(
 }
 
 ///|
+/// Discarded async responses since startup, or None if the guard is disabled.
+pub fn[T] CheckpointServer::discarded_results(
+  self : CheckpointServer[T],
+) -> UInt64? {
+  self.live.discarded_results()
+}
+
+///|
 /// Return revision and payload digest from a single committed snapshot.
 pub fn[T] CheckpointServer::current_identity(
   self : CheckpointServer[T],
@@ -164,6 +172,8 @@ pub async fn[R] with_checkpoint_server(
 /// Select at most one of readiness, ready_at_revision and ready_at_identity.
 /// The optional startup requirement is checked before build and run.
 /// The write policy applies to all calls to apply within this callback.
+/// Enable reject_stale_results to discard decisions spanning an installed
+/// revision change or a withdrawal from readiness, even after recovery.
 pub async fn[R] with_checkpoint_async_server(
   directory : String,
   build : (Bytes) -> @authz.AsyncService raise,
@@ -178,6 +188,7 @@ pub async fn[R] with_checkpoint_async_server(
   policy_timeout_ms~ : Int32 = default_policy_timeout_ms,
   max_in_flight~ : Int32 = default_max_in_flight,
   shared_capacity? : PolicyCapacity,
+  reject_stale_results~ : Bool = false,
 ) -> R {
   with_checkpoint(
     directory,
@@ -190,6 +201,7 @@ pub async fn[R] with_checkpoint_async_server(
         policy_timeout_ms~,
         max_in_flight~,
         shared_capacity?,
+        reject_stale_results~,
       )
     },
     run,

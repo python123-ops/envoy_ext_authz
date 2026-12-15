@@ -12,6 +12,39 @@ let default_policy_timeout_ms : Int32 = 250
 let default_max_in_flight : Int32 = 64
 
 ///|
+priv struct AsyncResultGuard {
+  mut replacements : UInt64
+  mut discarded : UInt64
+}
+
+///|
+/// Compare both counters on the same event loop before handing the response
+/// to the transport. A withdrawal followed by immediate recovery still counts.
+async fn AsyncResultGuard::check(
+  self : AsyncResultGuard,
+  readiness : Readiness?,
+  service : @authz.AsyncService,
+  ctx : @stream.RpcContext,
+  request : Bytes,
+  timeout_ms : Int32,
+) -> Bytes? {
+  let replacements = self.replacements
+  let withdrawals = match readiness {
+    Some(gate) => gate.withdrawals
+    None => 0UL
+  }
+  let response = timed_check(service, ctx, request, timeout_ms)
+  guard response is Some(_) else { return None }
+  if replacements != self.replacements ||
+    (readiness is Some(gate) && withdrawals != gate.withdrawals) {
+    self.discarded += 1UL
+    ctx.fail(@wire.Status::Unavailable.code(), "authorization policy changed")
+    return None
+  }
+  response
+}
+
+///|
 async fn timed_check(
   service : @authz.AsyncService,
   ctx : @stream.RpcContext,
@@ -72,6 +105,7 @@ fn make_async_server(
   policy_timeout_ms : Int32,
   max_in_flight : Int32,
   shared_capacity : PolicyCapacity?,
+  result_guard? : AsyncResultGuard,
 ) -> @grpc.GrpcServer raise AsyncServerConfigError {
   guard policy_timeout_ms > 0 else { raise InvalidPolicyTimeout }
   guard max_in_flight > 0 else { raise InvalidMaxInFlight }
@@ -104,7 +138,11 @@ fn make_async_server(
           }
         }
         let service = current_service()
-        timed_check(service, ctx, requests[0], policy_timeout_ms)
+        match result_guard {
+          None => timed_check(service, ctx, requests[0], policy_timeout_ms)
+          Some(g) =>
+            g.check(readiness, service, ctx, requests[0], policy_timeout_ms)
+        }
       }
       if response is Some(bytes) {
         (out.send)([bytes])

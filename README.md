@@ -17,7 +17,7 @@ python3 verification/run.py --demo --output _build/tenant-demo.json
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.55` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.55 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.55` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.56` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.56 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.56` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -513,7 +513,7 @@ async fn serve_order_policies(
 }
 ```
 
-异步策略使用 `new_reloadable_async_server`。每个请求通过准入检查时读取一次当前服务。替换后，后续请求使用新策略和新身份头配置，正在等待权限查询的请求仍按原服务生成响应。每一版的 `identity_headers` 都应包含上游信任的全部身份头，以便 SDK 在放行时覆盖或删除这些头。需要隔离两个版本的业务数据时，让每个回调持有独立的只读快照。[传输接口](transport/pkg.generated.mbti)
+异步策略使用 `new_reloadable_async_server`。每个请求通过准入检查时读取一次当前服务。替换后，后续请求使用新策略和新身份头配置。默认情况下，正在等待权限查询的请求仍按原服务生成响应。每一版的 `identity_headers` 都应包含上游信任的全部身份头，以便 SDK 在放行时覆盖或删除这些头。需要隔离两个版本的业务数据时，让每个回调持有独立的只读快照。[传输接口](transport/pkg.generated.mbti)
 
 超时、并发名额及可选的 `readiness` 属于服务器，多次替换共用这些设置。多副本部署需要向每个实例分发更新。
 
@@ -526,6 +526,26 @@ empty
 ```
 
 第一行让 Alice 读取 Acme 的订单，让 Bob 读取 Other 的订单。第二行撤销 Alice 的权限，第三行撤销全部权限。服务在更新完成后输出 `applied`。重复租户、未知用户、语法错误或超过 1024 字节的配置行会收到 `rejected`，服务继续使用原表。行以 LF 或 CRLF 结束，关闭标准输入会停止示例。配置输入由本机监督进程持有。[订单示例](examples/server/reload.mbt)
+
+### 撤权时丢弃尚未发出的异步结果
+
+Alice 发起订单查询后，鉴权服务正在等待权限目录回复。此时管理员撤销了 Alice 的权限。若要求这次查询也不能使用旧授权，可在 `new_reloadable_async_server`、`new_versioned_async_server` 或 `with_checkpoint_async_server` 中设置 `reject_stale_results=true`。
+
+```moonbit
+let live = @transport.new_versioned_async_server(
+  policy,
+  revision=1UL,
+  reject_stale_results=true,
+)
+```
+
+SDK 在异步检查完成后、将响应交给 gRPC 发送前再次检查服务状态。等待期间只要发生过策略替换或从就绪转为未就绪，旧的放行和拒绝结果都会被丢弃，调用方收到 `UNAVAILABLE`。即使副本随后恢复就绪，也不会重新使用旧结果。联调网关将这类错误映射为 HTTP 503。该选项不会自动重试策略、取消正在执行的查询或撤回已经发出的响应。
+
+按版本发布时，安装更高版本即使内容相同也会使旧结果失效。重复版本、旧版本、写入失败和未改变就绪状态的目标更新不会使结果失效。策略超时和后端故障保留原有错误。
+
+`live.discarded_results()` 返回当前监听器丢弃的结果总数，未启用时返回 `None`。策略层的 `CheckMetrics` 记录策略生成的结果，排查上游实际收到的请求时还需核对丢弃计数。示例 `reload-checkpoint-async` 使用与 `reload-checkpoint` 相同的参数，先检查本地权限表，再查询回环端口 19003 的权限目录。示例默认开启保护，并在查询端口的 `/metrics` 提供 `envoy_ext_authz_discarded_results_total`。
+
+运行下文的 `--rollout-rounds 5` 会额外启动异步服务和测试目录。脚本在目录收到请求后暂停回复，确认更新回执后再放行回复。5 轮共验证 50 次异步请求，其中 15 个旧放行结果和 5 个旧拒绝结果被丢弃。这 20 次请求均返回 503，上游收到 0 次请求。[异步测试](transport/async_result_guard_wbtest.mbt) · [五轮实测](verification/async-result-guard-rounds.json) · [完整联调](verification/async-result-guard-results.json)
 
 ### 防止迟到的更新恢复已撤销的权限
 
@@ -644,7 +664,7 @@ moon run examples/server --target native -- reload-checkpoint order-checkpoint 1
 
 通过 `curl -fsS http://127.0.0.1:19006/checkpoint-readiness` 可以读取 `waiting 6 7` 或 `ready 7 7`，依次表示状态、已安装版本和接流所需的最低版本。未启用时返回 `disabled`。SDK 的 `live.revision_readiness()` 返回对应快照或 `None`。
 
-下一次发布前，部署程序可以在控制通道提交 `ready-at 8`，或调用 `live.raise_ready_revision(8UL)`。如果当前版本低于新门槛，后续请求立即停止进入策略，已接收的异步请求继续使用原策略。重复设置相同门槛有效，降低门槛会返回 `ReadyRevisionRegression`。编译失败、写入失败和排队中的候选都不会改变已安装版本。
+下一次发布前，部署程序可以在控制通道提交 `ready-at 8`，或调用 `live.raise_ready_revision(8UL)`。如果当前版本低于新门槛，后续请求立即停止进入策略。已接收的异步请求继续执行，开启 `reject_stale_results` 时会丢弃这些请求的策略结果。重复设置相同门槛有效，降低门槛会返回 `ReadyRevisionRegression`。编译失败、写入失败和排队中的候选都不会改变已安装版本。
 
 接流门槛只在当前实例生效，重启时应从可信发布记录重新指定。只读或已停止更新的实例若落后于门槛，需要重新打开符合要求的检查点才能接流。[版本就绪测试](transport/checkpoint_readiness_wbtest.mbt) · [Envoy 健康检查与重启结果](verification/checkpoint-readiness-results.json)
 

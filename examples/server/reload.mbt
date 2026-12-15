@@ -4,7 +4,9 @@ let max_snapshot_bytes = 1024
 ///|
 // Each line is a complete tenant-to-reader table. The map is private to the
 // policy so a later reload cannot change a previously admitted request.
-fn compile_reader_service(line : BytesView) -> @authz.Service raise {
+fn compile_reader_policy(
+  line : BytesView,
+) -> ((@authz.Request) -> @authz.Decision) raise {
   guard line.length() <= max_snapshot_bytes else { fail("Snapshot too long") }
   let text = @utf8.decode(line)
   let readers : Map[String, String] = Map([])
@@ -22,15 +24,35 @@ fn compile_reader_service(line : BytesView) -> @authz.Service raise {
       readers[name] = user.to_owned()
     }
   }
+  return request => {
+    guard demo_user(request) is Some(user) else { return Deny(401) }
+    guard request.http_method == "GET" &&
+      order_tenant(request.path) is Some(tenant) &&
+      readers.get(tenant) == Some(user) else {
+      return Deny(403)
+    }
+    Allow([("x-authenticated-user", user)])
+  }
+}
+
+///|
+fn compile_reader_service(line : BytesView) -> @authz.Service raise {
   @authz.Service::new(
+    compile_reader_policy(line),
+    allowed_headers=["authorization"],
+    identity_headers=["x-authenticated-user"],
+  ).without_upstream_authorization()
+}
+
+///|
+fn compile_directory_reader(bytes : Bytes) -> @authz.AsyncService raise {
+  let policy = compile_reader_policy(bytes[:])
+  @authz.AsyncService::new(
     request => {
-      guard demo_user(request) is Some(user) else { return Deny(401) }
-      guard request.http_method == "GET" &&
-        order_tenant(request.path) is Some(tenant) &&
-        readers.get(tenant) == Some(user) else {
-        return Deny(403)
+      match policy(request) {
+        Allow(_) => directory_policy(request)
+        other => other
       }
-      Allow([("x-authenticated-user", user)])
     },
     allowed_headers=["authorization"],
     identity_headers=["x-authenticated-user"],

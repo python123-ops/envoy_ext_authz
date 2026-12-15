@@ -37,6 +37,14 @@ pub fn[T] VersionedServer::current_revision(
 }
 
 ///|
+/// Count discarded responses for this listener across installed revisions.
+pub fn[T] VersionedServer::discarded_results(
+  self : VersionedServer[T],
+) -> UInt64? {
+  self.policy.handle.discarded_results()
+}
+
+///|
 /// Install the proposed service only when its revision is greater. An equal
 /// revision returns AlreadyCurrent without comparing service contents.
 /// Comparison and installation run synchronously on the server's event loop.
@@ -70,6 +78,8 @@ pub fn new_versioned_server(
 ///|
 /// Start an asynchronous service at the supplied policy revision. Replacements
 /// retain the server's readiness, concurrency limit and timeout.
+/// With reject_stale_results, only installed revisions and readiness
+/// withdrawals invalidate pending decisions. Equal and older writes do not.
 pub fn new_versioned_async_server(
   initial : @authz.AsyncService,
   revision~ : UInt64,
@@ -77,6 +87,7 @@ pub fn new_versioned_async_server(
   policy_timeout_ms~ : Int32 = default_policy_timeout_ms,
   max_in_flight~ : Int32 = default_max_in_flight,
   shared_capacity? : PolicyCapacity,
+  reject_stale_results~ : Bool = false,
 ) -> VersionedServer[@authz.AsyncService] raise AsyncServerConfigError {
   let handle = new_reloadable_async_server(
     initial,
@@ -84,6 +95,7 @@ pub fn new_versioned_async_server(
     policy_timeout_ms~,
     max_in_flight~,
     shared_capacity?,
+    reject_stale_results~,
   )
   versioned(handle, revision)
 }

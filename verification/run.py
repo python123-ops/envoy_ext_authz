@@ -2038,6 +2038,86 @@ def verify_checkpoint_rollout(args, tmp, upstream, envoy):
         directory = tmp / ("delayed-probes" if delayed else "normal-probes")
         directory.mkdir()
         cases.extend(checkpoint_pool(args, directory, upstream, envoy, delayed=delayed))
+    cases.extend(verify_pending_results(args, tmp, upstream, envoy))
+    return cases
+
+
+def verify_pending_results(args, tmp, upstream, envoy):
+    directory = tmp / "async-checkpoint"
+    directory.mkdir(mode=0o700)
+    subprocess.run([str(args.server), "checkpoint-init", str(directory)], check=True)
+    command = [str(args.server), "reload-checkpoint-async", str(directory), "19006",
+               "--strict-revisions", "--ready-at-revision", "1"]
+    config = yaml.safe_load(CONFIG.read_text())
+    manager = config["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+    ext = next(f["typed_config"] for f in manager["http_filters"] if f["name"] == "envoy.filters.http.ext_authz")
+    ext["grpc_service"]["timeout"] = "2.5s"
+    path = tmp / "async-checkpoint.yaml"
+    path.write_text(yaml.safe_dump(config))
+    log = tmp / "async-checkpoint.log"
+    cases = []
+    with ExitStack() as stack:
+        backend = stack.enter_context(permission_directory(hold_timeout=5))
+        service = stack.enter_context(running(command, log, 19001, stdin=subprocess.PIPE))
+        output = stack.enter_context(log.open("rb"))
+        stack.enter_context(running(envoy + [str(path)], tmp / "async-checkpoint-envoy.log", 19000))
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+
+        def update(line, ack):
+            return send_reload_update(service, output, line.encode("ascii") + b"\n", ack.encode("ascii"))
+
+        def check(label, status, discarded, *, updates=(), lookup=True, reply=(200, b"acme")):
+            backend.entries["/allow/alice"] = reply
+            start = len(backend.lookups)
+            acks = []
+            if updates:
+                backend.release_alice.clear()
+            try:
+                pending = pool.submit(verify_request, upstream, label, status,
+                                      user="alice" if status == 200 else None,
+                                      upstream_authorization=False if status == 200 else None)
+                if updates:
+                    if not backend.alice_waiting.acquire(timeout=2):
+                        raise AssertionError(f"{label}: policy did not suspend in the directory")
+                    acks = [update(*pair) for pair in updates]
+                    if pending.done():
+                        raise AssertionError(f"{label}: check ended before the directory was released")
+            finally:
+                backend.release_alice.set()
+            case = pending.result(timeout=4)
+            if backend.lookups[start:] != (["/allow/alice"] if lookup else []) or backend.received_credentials:
+                raise AssertionError(f"{label}: unexpected directory lookup or credentials")
+            response, body = fetch_admin_text("/metrics")
+            metric = "envoy_ext_authz_discarded_results_total"
+            lines = body.decode("ascii").splitlines()
+            if (response.status != 200 or lines.count(f"# TYPE {metric} counter") != 1
+                    or [s for s in lines if s.startswith(metric)] != [f"{metric} {discarded}"]):
+                raise AssertionError(f"{label}: incorrect discarded result count")
+            cases.append({**case, "discarded_results": discarded, "updates_during_lookup": acks,
+                          "directory_lookups": len(backend.lookups) - start})
+
+        update("1 acme=alice", "applied 1")
+        check("a confirmed async grant forwards only the verified identity", 200, 0)
+        check("ignored and invalid writes preserve a pending grant", 200, 0, updates=[
+            ("1 acme=alice", "current 1"), ("0 empty", "stale 1"), ("1 empty", "conflict 1"),
+            ("2 acme=unknown", "rejected 1"), ("ready-at 1", "ready 1")])
+        check("a committed revocation discards the pending directory grant", 503, 1,
+              updates=[("2 empty", "applied 2")])
+        check("the installed revocation bypasses the directory", 403, 1, lookup=False)
+        update("3 acme=alice", "applied 3")
+        check("withdrawing readiness alone invalidates the pending grant", 503, 2,
+              updates=[("ready-at 4", "waiting 3")])
+        check("new checks refused before admission do not count as discarded results", 503, 2, lookup=False)
+        check_readiness_metrics(19006, "minimum", "behind", {"behind": 1})
+        update("4 acme=alice", "applied 4")
+        check("withdrawal and recovery during a lookup discard one result", 503, 3,
+              updates=[("ready-at 5", "waiting 4"), ("5 acme=alice", "applied 5")])
+        check("a pending directory denial also expires on replacement", 503, 4, reply=(404, b""),
+              updates=[("6 acme=alice", "applied 6")])
+        check("directory failure retains its own outcome during replacement", 503, 4, reply=(503, b""),
+              updates=[("7 acme=alice", "applied 7")])
+        check("fresh checks succeed after multiple invalidations", 200, 4)
+        check_readiness_metrics(19006, "minimum", "ready", {"behind": 1})
     return cases
 
 
@@ -2785,7 +2865,7 @@ def main():
     parser.add_argument("--capacity-rounds", type=int, default=0,
                         help="run only multi-replica saturation and recovery checks this many times")
     parser.add_argument("--rollout-rounds", type=int, default=0,
-                        help="repeat only the two-replica checkpoint rollout")
+                        help="repeat checkpoint rollouts and asynchronous revocation checks")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--demo", action="store_true",
                         help="exercise tenant isolation, identity forwarding and outage handling only")

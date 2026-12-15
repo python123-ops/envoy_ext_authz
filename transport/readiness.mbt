@@ -4,6 +4,7 @@
 pub struct Readiness {
   priv health : @health.HealthService
   priv mut retired : Bool
+  priv mut withdrawals : UInt64
   priv mut not_ready_rejected : UInt64
   priv mut retired_rejected : UInt64
   priv on_not_ready : (() -> Unit)?
@@ -99,6 +100,7 @@ fn new_readiness(on_not_ready? : () -> Unit) -> Readiness {
   let state = {
     health: @health.HealthService::new(),
     retired: false,
+    withdrawals: 0UL,
     not_ready_rejected: 0UL,
     retired_rejected: 0UL,
     on_not_ready,
@@ -113,6 +115,9 @@ fn new_readiness(on_not_ready? : () -> Unit) -> Readiness {
 pub fn Readiness::set_ready(self : Readiness, ready : Bool) -> Unit {
   if self.retired {
     return
+  }
+  if !ready && self.state() is Ready {
+    self.withdrawals += 1UL
   }
   let status : @health.ServingStatus = if ready { Serving } else { NotServing }
   self.health.set_status("", status)

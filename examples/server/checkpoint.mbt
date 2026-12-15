@@ -105,8 +105,8 @@ fn checkpoint_options(args : ArrayView[String]) -> CheckpointOptions raise {
 }
 
 ///|
-async fn apply_checkpoint_line(
-  live : @transport.CheckpointServer[@authz.Service],
+async fn[T] apply_checkpoint_line(
+  live : @transport.CheckpointServer[T],
   line : BytesView,
   reject_conflicts~ : Bool,
 ) -> @transport.PolicyUpdate {
@@ -137,8 +137,8 @@ async fn apply_checkpoint_line(
 }
 
 ///|
-async fn checkpoint_reply(
-  live : @transport.CheckpointServer[@authz.Service],
+async fn[T] checkpoint_reply(
+  live : @transport.CheckpointServer[T],
   line : BytesView,
   reject_conflicts~ : Bool,
 ) -> String {
@@ -184,6 +184,7 @@ async fn checkpoint_reply(
 async fn serve_checkpoint_orders(
   directory : String,
   options : CheckpointOptions,
+  use_directory~ : Bool = false,
 ) -> Unit {
   let {
     port,
@@ -196,49 +197,74 @@ async fn serve_checkpoint_orders(
     ready_at_identity,
     requirement,
   } = options
-  @transport.with_checkpoint_server(
-    directory,
-    bytes => compile_reader_service(bytes[:]),
-    live => {
-      run_versioned_listener(
-        port,
-        () => live.current_revision(),
-        [
-          () => live.server.serve(host="127.0.0.1", port=grpc_port),
-          () => {
-            read_snapshot_lines(@stdio.stdin, line => {
-              let result = checkpoint_reply(live, line, reject_conflicts~) catch {
-                @transport.ReadyRevisionRegression(_) => "threshold-regression"
-                @transport.ReadyIdentityConflict(_) => "target-conflict"
-                @transport.ConflictingReadinessModes => "readiness-mode"
-                @transport.RevisionReadinessDisabled => "readiness-disabled"
-                @transport.UpdatesDraining => "draining"
-                @transport.UpdateLimitReached(_) => "overloaded"
-                @transport.UpdateQueueTimeout(_) => "queue-timeout"
-                @transport.MissingBaseRevision => "revision-required"
-                @transport.MissingBaseIdentity => "identity-required"
-                @transport.ReadOnlyCheckpoint => "read-only"
-                @transport.BaseIdentityMismatch(_) => "identity-mismatch"
-                @transport.BaseRevisionMismatch(_, _) => "base-mismatch"
-                @transport.ConflictingRevision(_) => "conflict"
-                _ => "rejected"
-              }
-              @stdio.stdout.write(
-                result + " " + live.current_revision().to_string() + "\n",
-              )
-            })
-          },
-        ],
-        identity=() => live.current_identity(),
-        metrics=() => live.update_metrics(),
-        readiness=() => live.revision_readiness(),
-      )
-    },
-    requirement?,
-    write_policy~,
-    max_concurrent_updates?,
-    update_queue_timeout_ms?,
-    ready_at_revision?,
-    ready_at_identity?,
+  if use_directory {
+    @transport.with_checkpoint_async_server(
+      directory,
+      compile_directory_reader,
+      live => run_checkpoint_orders(live, port, grpc_port, reject_conflicts),
+      reject_stale_results=true,
+      policy_timeout_ms=2000,
+      requirement?,
+      write_policy~,
+      max_concurrent_updates?,
+      update_queue_timeout_ms?,
+      ready_at_revision?,
+      ready_at_identity?,
+    )
+  } else {
+    @transport.with_checkpoint_server(
+      directory,
+      bytes => compile_reader_service(bytes[:]),
+      live => run_checkpoint_orders(live, port, grpc_port, reject_conflicts),
+      requirement?,
+      write_policy~,
+      max_concurrent_updates?,
+      update_queue_timeout_ms?,
+      ready_at_revision?,
+      ready_at_identity?,
+    )
+  }
+}
+
+///|
+async fn[T] run_checkpoint_orders(
+  live : @transport.CheckpointServer[T],
+  port : Int32?,
+  grpc_port : Int32,
+  reject_conflicts : Bool,
+) -> Unit {
+  run_versioned_listener(
+    port,
+    () => live.current_revision(),
+    [
+      () => live.server.serve(host="127.0.0.1", port=grpc_port),
+      () => {
+        read_snapshot_lines(@stdio.stdin, line => {
+          let result = checkpoint_reply(live, line, reject_conflicts~) catch {
+            @transport.ReadyRevisionRegression(_) => "threshold-regression"
+            @transport.ReadyIdentityConflict(_) => "target-conflict"
+            @transport.ConflictingReadinessModes => "readiness-mode"
+            @transport.RevisionReadinessDisabled => "readiness-disabled"
+            @transport.UpdatesDraining => "draining"
+            @transport.UpdateLimitReached(_) => "overloaded"
+            @transport.UpdateQueueTimeout(_) => "queue-timeout"
+            @transport.MissingBaseRevision => "revision-required"
+            @transport.MissingBaseIdentity => "identity-required"
+            @transport.ReadOnlyCheckpoint => "read-only"
+            @transport.BaseIdentityMismatch(_) => "identity-mismatch"
+            @transport.BaseRevisionMismatch(_, _) => "base-mismatch"
+            @transport.ConflictingRevision(_) => "conflict"
+            _ => "rejected"
+          }
+          @stdio.stdout.write(
+            result + " " + live.current_revision().to_string() + "\n",
+          )
+        })
+      },
+    ],
+    identity=() => live.current_identity(),
+    metrics=() => live.update_metrics(),
+    readiness=() => live.revision_readiness(),
+    discarded=() => live.discarded_results(),
   )
 }
