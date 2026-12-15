@@ -6,6 +6,7 @@ pub struct Readiness {
   priv mut retired : Bool
   priv mut not_ready_rejected : UInt64
   priv mut retired_rejected : UInt64
+  priv on_not_ready : (() -> Unit)?
 }
 
 ///|
@@ -52,6 +53,9 @@ fn Readiness::try_admit(self : Readiness) -> Bool {
     Ready => true
     NotReady => {
       self.not_ready_rejected += 1UL
+      if self.on_not_ready is Some(record) {
+        record()
+      }
       false
     }
     Retired => {
@@ -87,11 +91,17 @@ pub fn Readiness::prometheus_text(self : Readiness) -> String {
 ///|
 /// Start with both the overall server and the authorization service NOT_SERVING.
 pub fn Readiness::new() -> Readiness {
+  new_readiness()
+}
+
+///|
+fn new_readiness(on_not_ready? : () -> Unit) -> Readiness {
   let state = {
     health: @health.HealthService::new(),
     retired: false,
     not_ready_rejected: 0UL,
     retired_rejected: 0UL,
+    on_not_ready,
   }
   state.set_ready(false)
   state

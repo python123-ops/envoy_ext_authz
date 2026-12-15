@@ -12,6 +12,35 @@ pub(all) suberror CheckpointReadinessError {
 priv struct RevisionGate {
   health : Readiness
   mut target : CheckpointRequirement
+  refusals : GateRefusals
+}
+
+///|
+priv struct GateRefusals {
+  mut state : CheckpointReadinessState
+  mut behind : UInt64
+  mut ahead : UInt64
+  mut digest_mismatch : UInt64
+}
+
+///|
+fn RevisionGate::new(target : CheckpointRequirement) -> RevisionGate {
+  let refusals : GateRefusals = {
+    state: BehindTarget,
+    behind: 0UL,
+    ahead: 0UL,
+    digest_mismatch: 0UL,
+  }
+  // Both server variants reject checks at the same admission point.
+  let health = new_readiness(on_not_ready=() => {
+    match refusals.state {
+      BehindTarget => refusals.behind += 1UL
+      AheadOfTarget => refusals.ahead += 1UL
+      DigestMismatch => refusals.digest_mismatch += 1UL
+      TargetSatisfied => ()
+    }
+  })
+  { health, target, refusals, }
 }
 
 ///|
@@ -22,6 +51,9 @@ pub struct CheckpointReadinessSnapshot {
   minimum : UInt64
   exact_identity : PolicyIdentity?
   ready : Bool
+  rejected_behind : UInt64
+  rejected_ahead : UInt64
+  rejected_digest_mismatch : UInt64
 }
 
 ///|
@@ -51,7 +83,7 @@ pub fn CheckpointReadinessSnapshot::state(
 }
 
 ///|
-/// Emit one active state and explicit zeros for all other states.
+/// Emit one active state and cumulative admission refusals by reason.
 /// The label set is independent of the revision and policy contents.
 pub fn CheckpointReadinessSnapshot::prometheus_text(
   self : CheckpointReadinessSnapshot,
@@ -66,6 +98,11 @@ pub fn CheckpointReadinessSnapshot::prometheus_text(
     $|envoy_ext_authz_checkpoint_readiness{mode="\{mode}",state="behind"} \{active(BehindTarget)}
     $|envoy_ext_authz_checkpoint_readiness{mode="\{mode}",state="ahead"} \{active(AheadOfTarget)}
     $|envoy_ext_authz_checkpoint_readiness{mode="\{mode}",state="digest_mismatch"} \{active(DigestMismatch)}
+    $|# HELP envoy_ext_authz_checkpoint_rejected_total Authorization checks refused at admission by checkpoint readiness.
+    $|# TYPE envoy_ext_authz_checkpoint_rejected_total counter
+    $|envoy_ext_authz_checkpoint_rejected_total{mode="\{mode}",reason="behind"} \{self.rejected_behind}
+    $|envoy_ext_authz_checkpoint_rejected_total{mode="\{mode}",reason="ahead"} \{self.rejected_ahead}
+    $|envoy_ext_authz_checkpoint_rejected_total{mode="\{mode}",reason="digest_mismatch"} \{self.rejected_digest_mismatch}
     $|
   )
 }
@@ -84,24 +121,37 @@ fn RevisionGate::refresh(
   if ready != (self.health.state() is Ready) {
     self.health.set_ready(ready)
   }
+  // Two different reasons can both leave gRPC health at NOT_SERVING.
+  self.refusals.state = self.snapshot(installed.revision).state()
+}
+
+///|
+fn RevisionGate::snapshot(
+  self : RevisionGate,
+  installed : UInt64,
+) -> CheckpointReadinessSnapshot {
+  let (minimum, exact_identity) = match self.target {
+    MinimumRevision(value) => (value, None)
+    ExactIdentity(expected) => (expected.revision, Some(expected))
+  }
+  {
+    installed,
+    minimum,
+    exact_identity,
+    ready: self.health.state() is Ready,
+    rejected_behind: self.refusals.behind,
+    rejected_ahead: self.refusals.ahead,
+    rejected_digest_mismatch: self.refusals.digest_mismatch,
+  }
 }
 
 ///|
 /// Return None when the server has no automatic checkpoint readiness target.
+/// Refusal counters retain the reason at admission for this server's lifetime.
 pub fn[T] CheckpointServer::revision_readiness(
   self : CheckpointServer[T],
 ) -> CheckpointReadinessSnapshot? {
-  guard self.gate is Some(gate) else { return None }
-  let (minimum, exact_identity) = match gate.target {
-    MinimumRevision(value) => (value, None)
-    ExactIdentity(expected) => (expected.revision, Some(expected))
-  }
-  Some({
-    installed: self.current_revision(),
-    minimum,
-    exact_identity,
-    ready: gate.health.state() is Ready,
-  })
+  self.gate.map(gate => gate.snapshot(self.current_revision()))
 }
 
 ///|

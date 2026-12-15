@@ -17,7 +17,7 @@ python3 verification/run.py --demo --output _build/tenant-demo.json
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.54` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.54 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.54` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.55` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.55 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.55` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -676,12 +676,23 @@ moon build --target native --release examples/server
 python3 verification/run.py --rollout-rounds 5 --output checkpoint-rollout.json
 ```
 
-每轮经过 16 个阶段，每阶段在健康检查收敛后发送 8 次订单请求。脚本读取 Envoy 的逐端点 `rq_total` 增量，核对每个副本实际收到的鉴权请求数，并检查上游收到的身份和请求数。
+每轮分别验证健康检查收敛后和下一次探测前的路由行为。脚本读取 Envoy 的逐端点 `rq_total` 增量，核对每个副本实际收到的鉴权请求数，并检查上游收到的身份和请求数。
+
+**健康检查收敛后**，脚本分 16 个阶段，每阶段发送 8 次订单请求。
 
 - **滚动发布**。一台副本落后、摘要不符或离线时，另一台已就绪副本处理全部请求。重启的副本从自己的检查点恢复，匹配发布目标后重新接流。
 - **撤权**。只要仍有一个副本按旧授权接流，Alice 就可能继续读到订单。示例先向两个副本下发撤权目标，等旧授权全部退出，再提交撤权策略。没有就绪副本期间请求返回 503。第一台副本安装正确的撤权策略后，请求返回 403。此流程不会取消已经进入策略的请求。
 
-在 Envoy 1.40.2 上连续运行 5 轮，640 次请求中有 280 次成功到达上游，240 次返回 403，120 次返回 503。未就绪和离线副本收到的鉴权请求数均为 0。统计覆盖各阶段健康检查收敛后的请求，不含状态切换过程中的流量。[五轮逐端点数据](verification/checkpoint-rollout-rounds.json) · [完整联调报告](verification/checkpoint-rollout-results.json)
+**下一次探测前**，脚本在另一组独立副本上将测试用探测间隔设为 120 秒。Envoy 首次确认两个副本健康后，脚本通过 4 个并发客户端分 6 个阶段发送请求，每阶段 24 次。每阶段结束时都检查探测次数没有增加、Envoy 仍将两个副本列为健康，并逐个核对副本拒绝计数。这样可以复现副本已停止接流、网关仍在向它发请求的情况。
+
+在 Envoy 1.40.2 上连续运行 5 轮的结果如下。
+
+| 测试条件 | 请求数 | 200 | 403 | 503 | 到达上游 |
+|---|---:|---:|---:|---:|---:|
+| 健康检查收敛后 | 640 | 280 | 240 | 120 | 280 |
+| 下一次探测前 | 720 | 120 | 180 | 420 | 120 |
+
+收敛后，未就绪和离线副本收到的鉴权请求数均为 0。延长探测间隔的测试中，120 次成功请求均发生在下发撤权目标之前。两个副本都确认收到撤权目标后，600 次新请求中，420 次由未就绪副本拦下，180 次由已生效的撤权策略拒绝，上游收到 0 次请求。此结果不覆盖下发目标前已进入策略的请求。[五轮逐端点数据](verification/checkpoint-refusals-rounds.json) · [完整联调报告](verification/checkpoint-refusals-results.json)
 
 ### 统一限制运行中的策略更新
 
@@ -755,6 +766,7 @@ moon run examples/server --target native -- reload-checkpoint order-checkpoint 1
 | `envoy_ext_authz_checkpoint_updates_in_flight_peak` | 本次打开检查点以来的并发更新峰值。 |
 | `envoy_ext_authz_checkpoint_updates_total` | 按 `outcome` 累计已结束的更新，每次调用只记一个结果。 |
 | `envoy_ext_authz_checkpoint_readiness` | 启用自动接流条件时，按 `mode` 和 `state` 输出四条序列，当前状态为 1，其余为 0。 |
+| `envoy_ext_authz_checkpoint_rejected_total` | 按 `mode` 和 `reason` 累计因检查点未就绪而在策略执行前拒绝的鉴权请求。 |
 
 调用 `live.revision_readiness()` 获取快照后，使用 `state()` 诊断副本状态，使用 `prometheus_text()` 导出就绪指标。最低版本模式为 `minimum`，精确匹配模式为 `exact`。未启用自动接流时，示例省略这组指标。
 
@@ -764,6 +776,14 @@ moon run examples/server --target native -- reload-checkpoint order-checkpoint 1
 | `BehindTarget` | `behind` | 已安装版本低于目标版本。 |
 | `AheadOfTarget` | `ahead` | 已安装版本高于精确目标，等待部署程序确认新版本。 |
 | `DigestMismatch` | `digest_mismatch` | 版本相同，策略摘要与精确目标不符。 |
+
+就绪快照的 `rejected_behind`、`rejected_ahead` 和 `rejected_digest_mismatch` 分别对应 `reason="behind"`、`reason="ahead"` 和 `reason="digest_mismatch"`。计数按请求到达时的原因累加，副本恢复就绪后保留，重启后清零。健康探测、业务策略返回的 403 和 Envoy 因没有健康端点而直接返回的 503 均不计入。
+
+排查发布期间的 503 时，可以按副本和原因查询最近 5 分钟的拒绝次数。
+
+```promql
+sum by (instance, reason) (increase(envoy_ext_authz_checkpoint_rejected_total[5m]))
+```
 
 计数器区分成功提交 `applied`、重复版本 `current`、过期版本 `stale` 和版本冲突 `conflict`。缺少基准会计入 `revision_required` 或 `identity_required`，基准不符会计入 `revision_mismatch` 或 `identity_mismatch`。其余结果为只读拒绝 `read_only`、停止发布后拒绝更新 `drain_rejected`、并发满额 `overloaded`、等待写锁超时 `queue_timeout`、候选过大或编译失败 `invalid_candidate`、存储失败 `store_error` 和任务取消 `cancelled`。
 

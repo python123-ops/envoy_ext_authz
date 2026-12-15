@@ -141,6 +141,9 @@ pub struct CheckpointReadinessSnapshot {
   minimum : UInt64
   exact_identity : PolicyIdentity?
   ready : Bool
+  rejected_behind : UInt64
+  rejected_ahead : UInt64
+  rejected_digest_mismatch : UInt64
 }
 pub fn CheckpointReadinessSnapshot::prometheus_text(Self) -> String
 pub fn CheckpointReadinessSnapshot::state(Self) -> CheckpointReadinessState

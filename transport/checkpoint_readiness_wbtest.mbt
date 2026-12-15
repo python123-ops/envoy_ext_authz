@@ -163,6 +163,7 @@ async test "a raised target blocks new checks while an admitted async check fini
             )
             release.release()
             assert_eq(admitted.wait().one(), versioned_allow_reply)
+            assert_eq(live.revision_readiness().unwrap().rejected_behind, 1UL)
           })
         })
       },

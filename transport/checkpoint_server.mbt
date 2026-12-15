@@ -104,10 +104,7 @@ async fn[T, R] with_checkpoint(
   )
   defer store.close()
   let initial = store.current()
-  let gate : RevisionGate? = target.map(target => {
-    health: Readiness::new(),
-    target,
-  })
+  let gate = target.map(RevisionGate::new)
   let health = match gate {
     Some(g) => Some(g.health)
     None => readiness

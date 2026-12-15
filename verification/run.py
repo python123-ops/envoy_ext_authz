@@ -1863,14 +1863,19 @@ def verify_checkpoint(args, tmp, upstream, envoy):
     return cases
 
 
-def check_readiness_metrics(port, mode, state):
+def check_readiness_metrics(port, mode, state, rejected=None):
     response, body = fetch_admin_text("/metrics", port=port)
     metric = "envoy_ext_authz_checkpoint_readiness"
     states = ("ready", "behind", "ahead", "digest_mismatch")
     expected = [f'{metric}{{mode="{mode}",state="{key}"}} {int(key == state)}' for key in states]
+    counter = "envoy_ext_authz_checkpoint_rejected_total"
+    expected_totals = [f'{counter}{{mode="{mode}",reason="{key}"}} {(rejected or {}).get(key, 0)}'
+                       for key in states[1:]]
     lines = body.decode("ascii").splitlines()
     if (response.status != 200 or state not in states or lines.count(f"# TYPE {metric} gauge") != 1
             or sorted(line for line in lines if line.startswith(metric)) != sorted(expected)
+            or lines.count(f"# TYPE {counter} counter") != 1
+            or sorted(line for line in lines if line.startswith(counter)) != sorted(expected_totals)
             or re.search(rb"[0-9a-f]{64}|alice|acme|bob", body)):
         raise AssertionError(f"unexpected checkpoint metrics for {mode} target, expected {state}")
 
@@ -2028,6 +2033,15 @@ def authz_request_counts(admin_port):
 
 
 def verify_checkpoint_rollout(args, tmp, upstream, envoy):
+    cases = []
+    for delayed in (False, True):
+        directory = tmp / ("delayed-probes" if delayed else "normal-probes")
+        directory.mkdir()
+        cases.extend(checkpoint_pool(args, directory, upstream, envoy, delayed=delayed))
+    return cases
+
+
+def checkpoint_pool(args, tmp, upstream, envoy, *, delayed):
     ports = (19201, 19202)
     queries = (19206, 19207)
     config = yaml.safe_load(CONFIG.read_text())
@@ -2039,6 +2053,9 @@ def verify_checkpoint_rollout(args, tmp, upstream, envoy):
     configure_health_probe(config, authz, {
         "grpc_health_check": {"service_name": "envoy.service.auth.v3.Authorization"},
     })
+    if delayed:
+        # Keep the initial healthy endpoints in rotation until this test finishes.
+        authz["health_checks"][0].update(interval="120s", no_traffic_interval="120s")
     path = tmp / "rollout.yaml"
     path.write_text(yaml.safe_dump(config))
     address = tmp / "rollout.addr"
@@ -2059,12 +2076,20 @@ def verify_checkpoint_rollout(args, tmp, upstream, envoy):
             return server, stack.enter_context(log.open("rb"))
 
         replicas = [start(i, 1, grant) for i in range(2)]
+
+        def update(index, line, expected):
+            return send_reload_update(*replicas[index], (line + "\n").encode("ascii"), expected.encode("ascii"))
+
+        if delayed:
+            for i in range(2):
+                update(i, "1 acme=alice", "applied 1")
         gateway = envoy + [str(path), "--admin-address-path", str(address)]
         stack.enter_context(running(gateway, tmp / "rollout-envoy.log", 19000))
         admin_port = int(address.read_text().strip().rsplit(":", 1)[1])
 
-        def update(index, line, expected):
-            return send_reload_update(*replicas[index], (line + "\n").encode("ascii"), expected.encode("ascii"))
+        if delayed:
+            wait_for_health(admin_port, 2)
+            return verify_between_probes(admin_port, upstream, ports, queries, update, revoke)
 
         def probe(label, left, right, status, ack=None):
             states = [left, right]
@@ -2122,6 +2147,69 @@ def verify_checkpoint_rollout(args, tmp, upstream, envoy):
               update(1, "4 empty", "applied 4"))
         probe("both replicas converge on the same confirmed revocation", "ready", "ready", 403,
               update(1, f"ready-identity 4 {revoke}", "ready 4"))
+    return cases
+
+
+def verify_between_probes(admin_port, upstream, ports, queries, update, revoke):
+    cases = []
+    totals = [{}, {}]
+    size = 24
+
+    def health_checks():
+        response, body = fetch_admin_text("/stats?format=json&filter=cluster.authz", port=admin_port)
+        stats = {s["name"]: s.get("value", 0) for s in json.loads(body)["stats"] if "name" in s}
+        if response.status != 200 or stats["cluster.authz.membership_healthy"] != 2:
+            raise AssertionError("expected Envoy to retain both healthy hosts between probes")
+        return stats["cluster.authz.health_check.attempt"]
+
+    def request(_):
+        response, body = call_gateway(headers={**HEADERS, "x-authenticated-user": "bob"})
+        if response.status == 200 and json.loads(body) != ["alice"]:
+            raise AssertionError("unexpected upstream identity between probes")
+        return response.status
+
+    baseline = health_checks()
+
+    def burst(label, left, right, *, ready_status=403):
+        states = [left, right]
+        before = authz_request_counts(admin_port)
+        arrived = upstream.requests
+        credentials = upstream.requests_with_authorization
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            statuses = list(pool.map(request, range(size)))
+        after = authz_request_counts(admin_port)
+        checks = [after[p] - before[p] for p in ports]
+        if health_checks() != baseline or sum(checks) != size or min(checks) < 1:
+            raise AssertionError(f"{label}: invalid probe window or routing counts {checks}")
+        refused = 0
+        for i, (state, count) in enumerate(zip(states, checks)):
+            if state != "ready":
+                refused += count
+                totals[i][state] = totals[i].get(state, 0) + count
+            check_readiness_metrics(queries[i], "exact", state, totals[i])
+        forwarded = size - refused if ready_status == 200 else 0
+        if (statuses.count(503) != refused or statuses.count(ready_status) != size - refused
+                or upstream.requests - arrived != forwarded or upstream.requests_with_authorization != credentials):
+            raise AssertionError(f"{label}: unexpected responses {statuses} or upstream traffic")
+        cases.append({"case": label, "replica_states": states, "authorization_checks": checks,
+                      "healthy_authz_endpoints": 2, "probe_interval_seconds": 120, "additional_probes": 0,
+                      "requests": size, "workers": 4, "http_counts": {str(n): statuses.count(n) for n in (200, 403, 503)},
+                      "rejected_totals": [dict(t) for t in totals], "upstream_requests": upstream.requests - arrived})
+
+    burst("both grants serve before the next health probe", "ready", "ready", ready_status=200)
+    for i in range(2):
+        update(i, f"ready-identity 2 {revoke}", "waiting 1")
+    burst("both old grants refuse new checks before Envoy notices withdrawal", "behind", "behind")
+    update(0, "2 acme=alice", "applied 2")
+    update(1, "3 acme=alice", "applied 3")
+    burst("two unready grants report distinct refusal reasons between probes", "digest_mismatch", "ahead")
+    update(0, f"ready-identity 4 {revoke}", "waiting 2")
+    update(1, f"ready-identity 4 {revoke}", "waiting 3")
+    burst("retargeting attributes new refusals without rewriting prior counts", "behind", "behind")
+    update(0, "4 empty", "applied 4")
+    burst("policy denials and admission refusals coexist before the next probe", "ready", "behind")
+    update(1, "4 empty", "applied 4")
+    burst("both revocations deny access without increasing refusal counters", "ready", "ready")
     return cases
 
 
