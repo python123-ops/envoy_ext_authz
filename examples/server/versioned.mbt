@@ -76,6 +76,7 @@ async fn run_versioned_listener(
   readiness? : () -> @transport.CheckpointReadinessSnapshot?,
   discarded? : () -> UInt64?,
   cancelled? : () -> UInt64?,
+  stale? : () -> @transport.StaleChecks?,
 ) -> Unit {
   if port is Some(p) {
     tasks.push(() => {
@@ -104,6 +105,14 @@ async fn run_versioned_listener(
               $|# HELP envoy_ext_authz_cancelled_stale_checks_total Async checks cancelled after replacement or withdrawal.
               $|# TYPE envoy_ext_authz_cancelled_stale_checks_total counter
               $|envoy_ext_authz_cancelled_stale_checks_total \{n}
+              $|
+            )
+          }
+          if stale is Some(capture) && capture() is Some(checks) {
+            updates += (
+              $|# HELP envoy_ext_authz_stale_checks_pending Obsolete local policy evaluations still awaiting cleanup.
+              $|# TYPE envoy_ext_authz_stale_checks_pending gauge
+              $|envoy_ext_authz_stale_checks_pending \{checks.pending()}
               $|
             )
           }

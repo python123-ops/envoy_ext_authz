@@ -13,6 +13,9 @@ let default_max_in_flight : Int32 = 64
 
 ///|
 priv struct AsyncResultGuard {
+  readiness : Readiness?
+  mut current : CheckBatch
+  previous : Map[(UInt64, UInt64), CheckBatch]
   mut replacements : UInt64
   mut discarded : UInt64
   replaced : @cond_var.Cond?
@@ -24,17 +27,16 @@ priv struct AsyncResultGuard {
 /// to the transport. A withdrawal followed by immediate recovery still counts.
 async fn AsyncResultGuard::check(
   self : AsyncResultGuard,
-  readiness : Readiness?,
   service : @authz.AsyncService,
   ctx : @stream.RpcContext,
   request : Bytes,
   timeout_ms : Int32,
 ) -> Bytes? {
-  let replacements = self.replacements
-  let withdrawals = match readiness {
-    Some(gate) => gate.withdrawals
-    None => 0UL
-  }
+  let readiness = self.readiness
+  let batch = self.current_batch()
+  batch.pending += 1
+  defer self.release_batch(batch)
+  let (replacements, withdrawals) = batch.key
   let outcome = if self.replaced is Some(replaced) {
     // Check the generation before waiting so an early broadcast cannot be lost.
     // Outer None means superseded. The inner None is a policy timeout.
@@ -190,8 +192,7 @@ fn make_async_server(
               ctx,
               timed_policy(service, requests[0], policy_timeout_ms),
             )
-          Some(g) =>
-            g.check(readiness, service, ctx, requests[0], policy_timeout_ms)
+          Some(g) => g.check(service, ctx, requests[0], policy_timeout_ms)
         }
       }
       if response is Some(bytes) {

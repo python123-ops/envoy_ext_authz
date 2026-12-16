@@ -175,6 +175,7 @@ pub fn[T] CheckpointServer::discarded_results(Self[T]) -> UInt64?
 pub async fn[T] CheckpointServer::drain_updates(Self[T], timeout_ms? : Int32) -> Bool
 pub fn[T] CheckpointServer::raise_ready_revision(Self[T], UInt64) -> Unit raise CheckpointReadinessError
 pub fn[T] CheckpointServer::revision_readiness(Self[T]) -> CheckpointReadinessSnapshot?
+pub fn[T] CheckpointServer::stale_checks(Self[T]) -> StaleChecks?
 pub fn[T] CheckpointServer::update_metrics(Self[T]) -> CheckpointMetricsSnapshot
 
 pub struct CheckpointStore {
@@ -266,6 +267,13 @@ pub struct ReloadableServer[T] {
 pub fn[T] ReloadableServer::cancelled_stale_checks(Self[T]) -> UInt64?
 pub fn[T] ReloadableServer::discarded_results(Self[T]) -> UInt64?
 pub fn[T] ReloadableServer::replace_service(Self[T], T) -> Unit
+pub fn[T] ReloadableServer::stale_checks(Self[T]) -> StaleChecks?
+
+pub struct StaleChecks {
+  // private fields
+}
+pub fn StaleChecks::pending(Self) -> Int32
+pub async fn StaleChecks::wait(Self, timeout_ms~ : Int32) -> Bool
 
 pub struct VersionedServer[T] {
   server : @net.GrpcServer
@@ -275,6 +283,7 @@ pub fn[T] VersionedServer::cancelled_stale_checks(Self[T]) -> UInt64?
 pub fn[T] VersionedServer::current_revision(Self[T]) -> UInt64
 pub fn[T] VersionedServer::discarded_results(Self[T]) -> UInt64?
 pub fn[T] VersionedServer::replace_if_newer(Self[T], T, revision~ : UInt64) -> PolicyUpdate
+pub fn[T] VersionedServer::stale_checks(Self[T]) -> StaleChecks?
 
 // Type aliases
 

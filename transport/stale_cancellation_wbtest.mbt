@@ -194,7 +194,14 @@ async test "a protected callback retains its slot until it can unwind" {
       let busy = channel.unary(check_path, req)
       let occupied = budget.snapshot().in_flight
       let premature = cleaned
+      let stale = live.stale_checks().unwrap()
+      let pending = stale.pending()
+      let drained = stale.wait(timeout_ms=10)
       release.release()
+      assert_eq(pending, 1)
+      assert_false(drained)
+      assert_true(stale.wait(timeout_ms=1000))
+      assert_eq(stale.pending(), 0)
       assert_eq(busy.grpc_status, 8)
       assert_eq(occupied, 1)
       assert_false(premature)
@@ -255,6 +262,7 @@ async test "client disconnect removes cancellation waiters without counting a po
       versioned_allow_reply,
     )
     assert_eq(live.cancelled_stale_checks(), Some(0UL))
+    assert_eq(live.stale_checks().unwrap().pending(), 0)
   })
 }
 

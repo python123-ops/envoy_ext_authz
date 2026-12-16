@@ -17,7 +17,7 @@ python3 verification/run.py --demo --output _build/tenant-demo.json
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.57` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.57 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.57` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.58` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.58 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.58` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -568,6 +568,30 @@ moon run examples/server --target native -- reload-checkpoint-async order-checkp
 ```
 
 使用 `python3 verification/run.py --rollout-rounds 5 --output checkpoint-rollout.json` 可自动启动所需服务。取消测试将并发上限设为 1，在 Alice 等待目录回复时请求 Bob 的订单，确认名额已满。随后安装撤权策略，或先停止接流再恢复。5 轮共 45 次请求，10 次旧检查均返回 503，上游收到 0 次。目录仍未回复 Alice 时，Bob 的 10 次重试均返回 200，上游读到的身份均为 Bob。[原生边界测试](transport/stale_cancellation_wbtest.mbt) · [五轮数据](verification/stale-cancellation-rounds.json) · [完整联调](verification/stale-cancellation-results.json)
+
+### 发布后等待旧策略退出
+
+发布新的权限表后，部署程序可能需要关闭旧策略专用的连接池。若新策略仍在接收流量，共享并发预算可能一直有请求。此时可以在替换成功后调用 `live.stale_checks()`，只等待调用时已经失效、仍在执行或清理的检查。
+
+```moonbit
+if live.stale_checks() is Some(checks) {
+  if checks.wait(timeout_ms=1000) {
+    println("stale checks drained")
+  } else {
+    println(checks.pending())
+  }
+}
+```
+
+- `new_reloadable_async_server`、`new_versioned_async_server` 和 `with_checkpoint_async_server` 启用 `reject_stale_results` 或 `cancel_stale_checks` 后支持此接口。同步服务或未启用保护的服务返回 `None`，无法据此判断是否已清理完毕。
+- `pending()` 返回这批检查中尚未退出的数量。等待范围包括此前多次替换或停止接流造成的失效检查。后续发布和新请求不会扩大范围。要确认下一次发布的清理进度，需重新调用 `stale_checks()`。
+- `wait` 的超时适用于整批检查。非正数立即查询，超时返回 `false`。超时或取消等待不会中止策略执行，可以用原句柄重试。多个等待者可以共享同一句柄。
+
+确认范围限于当前监听器的本地策略回调及其清理工作。若多个监听器共用旧资源，需在各自完成策略切换后分别等待。远端权限目录和 gRPC 响应传输可能仍在继续。
+
+在 `reload-checkpoint-async` 的标准输入中发送 `wait-stale 0` 立即查询，或发送 `wait-stale 1000` 最多等待一秒。返回 `stale-pending` 或 `stale-drained`，后面的数字是已安装版本。同步示例返回 `stale-disabled`。控制命令串行执行，等待期间仍可处理鉴权请求。通过 `/metrics` 的 `envoy_ext_authz_stale_checks_pending` 可以查看采集时所有尚未退出的旧检查。
+
+运行 `--rollout-rounds 5` 时，脚本让 Alice 的第 7 版查询停在权限目录，确认 15 毫秒等待超时后依次发布第 8、9 版。5 轮中待清理数都保持为 1，Bob 均能按第 9 版读取订单。目录恢复后待清理数归零，Alice 的旧请求返回 503，重新请求返回 403，两次请求均未到达上游。[多版本和并发等待测试](transport/stale_checks_wbtest.mbt) · [五轮实测](verification/stale-check-drain-rounds.json) · [完整联调](verification/stale-check-drain-results.json)
 
 ### 防止迟到的更新恢复已撤销的权限
 

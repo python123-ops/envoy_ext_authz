@@ -75,6 +75,9 @@ pub fn new_reloadable_async_server(
   let result_guard : AsyncResultGuard? = if reject_stale_results ||
     cancel_stale_checks {
     Some({
+      readiness,
+      current: CheckBatch::new((0UL, 0UL)),
+      previous: Map([]),
       replacements: 0UL,
       discarded: 0UL,
       cancelled: 0UL,

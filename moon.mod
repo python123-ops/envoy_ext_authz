@@ -1,6 +1,6 @@
 name = "python123-ops/envoy_ext_authz"
 
-version = "0.1.0-rc.57"
+version = "0.1.0-rc.58"
 
 readme = "README.md"
 

@@ -164,6 +164,15 @@ async fn[T] checkpoint_reply(
         "waiting"
       }
     }
+    [.. b"wait-stale ", .. field] => {
+      guard control_number(field) is Some(timeout_ms) else { return "rejected" }
+      guard live.stale_checks() is Some(checks) else { return "stale-disabled" }
+      if checks.wait(timeout_ms~) {
+        "stale-drained"
+      } else {
+        "stale-pending"
+      }
+    }
     b"drain-updates" => {
       ignore(live.drain_updates())
       "updates-drained"
@@ -286,5 +295,6 @@ async fn[T] run_checkpoint_orders(
     readiness=() => live.revision_readiness(),
     discarded=() => live.discarded_results(),
     cancelled=() => live.cancelled_stale_checks(),
+    stale=() => live.stale_checks(),
   )
 }

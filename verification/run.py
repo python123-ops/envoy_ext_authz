@@ -1302,6 +1302,7 @@ def is_reload_ack(line):
         b"applied", b"rejected", b"current", b"stale", b"conflict", b"base-mismatch", b"identity-mismatch",
         b"revision-required", b"identity-required", b"read-only", b"overloaded", b"queue-timeout",
         b"updates-drained", b"updates-pending", b"draining", b"ready", b"waiting",
+        b"stale-pending", b"stale-drained", b"stale-disabled",
         b"threshold-regression", b"readiness-disabled", b"target-conflict", b"readiness-mode")
 
 
@@ -1940,6 +1941,8 @@ def verify_checkpoint_readiness(args, tmp, upstream, envoy):
 
     with revision_instance("revision-gate", ["2", "--min-revision", "0"]) as (admin_port, update):
         probe("a restored checkpoint below the target stays out of rotation", 0, 2, 503)
+        probe("a synchronous listener cannot acknowledge stale async cleanup", 0, 2, 503,
+              update(b"wait-stale 0", b"stale-disabled 0"))
         response, _ = fetch_admin_text("/checkpoint-readiness", "POST")
         if response.status != 405 or response.headers.get("Allow") != "GET":
             raise AssertionError("checkpoint readiness endpoint must be read-only")
@@ -2125,6 +2128,61 @@ def verify_pending_results(args, tmp, upstream, envoy, *, cancel=False):
               updates=[("7 acme=alice", "applied 7")])
         check("fresh checks succeed after multiple invalidations", 200, 4)
         check_readiness_metrics(19006, "minimum", "ready", {"behind": 1})
+        cases.extend(verify_stale_drain(upstream, backend, pool, update))
+    return cases
+
+
+def verify_stale_drain(upstream, backend, pool, update):
+    cases = []
+    metric = "envoy_ext_authz_stale_checks_pending"
+
+    def observe(label, count, *, command=None, case=None):
+        ack = update(*command) if command else None
+        response, body = fetch_admin_text("/metrics")
+        lines = body.decode("ascii").splitlines()
+        if (response.status != 200 or lines.count(f"# TYPE {metric} gauge") != 1
+                or [s for s in lines if s.startswith(metric)] != [f"{metric} {count}"]):
+            raise AssertionError(f"{label}: inaccurate stale count")
+        cases.append({"case": label, "stale_pending": count, **(case or {}),
+                      **({"snapshot_ack": ack} if ack else {})})
+
+    for invalid in ("wait-stale", "wait-stale -1", "wait-stale 00", "wait-stale 2147483648", "wait-stale 1 2"):
+        update(invalid, "rejected 7")
+    before = upstream.requests
+    start = len(backend.lookups)
+    backend.release_alice.clear()
+    pending = pool.submit(call_gateway)
+    try:
+        if not backend.alice_waiting.acquire(timeout=2):
+            raise AssertionError("stale drain test did not reach the directory")
+        observe("an active lookup for the current policy does not delay cleanup", 0,
+                command=("wait-stale 0", "stale-drained 7"))
+        observe("a conflicting write leaves the pending lookup current", 0,
+                command=("7 empty", "conflict 7"))
+        observe("withdrawal marks an admitted lookup stale before a new policy arrives", 1,
+                command=("ready-at 8", "waiting 7"))
+        observe("a bounded cleanup wait can expire without cancelling the lookup", 1,
+                command=("wait-stale 15", "stale-pending 7"))
+        observe("publishing the replacement preserves the old cleanup count", 1,
+                command=("8 other=bob", "applied 8"))
+        observe("a second replacement cannot count the same lookup twice", 1,
+                command=("9 other=bob", "applied 9"))
+        bob = verify_request(upstream, "the current policy serves Bob during old policy cleanup", 200,
+                             path="/tenants/other/orders/1", headers={"Authorization": "Bearer bob-demo"},
+                             user="bob", upstream_authorization=False)
+        observe(bob["case"], 1, case=bob, command=("wait-stale 0", "stale-pending 9"))
+        if pending.done() or backend.lookups[start:] != ["/allow/alice", "/allow/bob"]:
+            raise AssertionError("expected only the previous Alice lookup to remain pending")
+    finally:
+        backend.release_alice.set()
+    observe("cleanup can be confirmed after the directory resumes", 0,
+            command=("wait-stale 1000", "stale-drained 9"))
+    response, _ = pending.result(timeout=3)
+    if response.status != 503 or upstream.requests - before != 1 or backend.received_credentials:
+        raise AssertionError("obsolete grant reached the upstream or leaked credentials")
+    observe("the drained result never forwards Alice", 0, case={"http": response.status, "upstream_requests": 0})
+    denied = verify_request(upstream, "new checks still enforce the committed revocation after cleanup", 403)
+    observe(denied["case"], 0, case=denied, command=("wait-stale 0", "stale-drained 9"))
     return cases
 
 
@@ -2156,6 +2214,7 @@ def verify_stale_cancellation(upstream, backend, pool, update):
             ack = update(*change)
             # The directory is still blocked. A policy timeout must not satisfy this check.
             record(pending.result(timeout=3), cancelled, snapshot_ack=ack, directory_held=True)
+            update("wait-stale 0", f"stale-drained {ack.split()[-1]}")
             if restore:
                 record(verify_request(upstream, "a withdrawn listener still refuses Bob", 503, **bob),
                        cancelled)
