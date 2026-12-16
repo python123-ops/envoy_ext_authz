@@ -173,6 +173,19 @@ async fn[T] checkpoint_reply(
         "stale-pending"
       }
     }
+    [.. b"cancel-stale ", .. field] => {
+      let expected = parse_revision(@utf8.decode(field))
+      guard expected == live.current_revision() else { return "base-mismatch" }
+      guard live.stale_checks() is Some(checks) &&
+        checks.request_cancel() is Some(count) else {
+        return "stale-disabled"
+      }
+      if count > 0 {
+        "cancel-requested"
+      } else {
+        "no-cancel"
+      }
+    }
     b"drain-updates" => {
       ignore(live.drain_updates())
       "updates-drained"
@@ -190,19 +203,27 @@ async fn[T] checkpoint_reply(
 }
 
 ///|
+priv enum StaleMode {
+  DiscardOnly
+  Automatic
+  Manual
+}
+
+///|
 fn async_checkpoint_options(
   args : ArrayView[String],
-) -> (CheckpointOptions, Bool, Int32) raise {
-  let (rest, cancel) = match args {
-    ["--cancel-stale-checks", .. rest] => (rest, true)
-    _ => (args, false)
+) -> (CheckpointOptions, StaleMode, Int32) raise {
+  let (rest, mode) : (ArrayView[String], StaleMode) = match args {
+    ["--cancel-stale-checks", .. rest] => (rest, Automatic)
+    ["--manual-stale-cancellation", .. rest] => (rest, Manual)
+    _ => (args, DiscardOnly)
   }
   let (options, limit) = match rest {
     ["--max-in-flight", value, .. tail] =>
       (tail, positive_checkpoint_option(value))
     _ => (rest, 64)
   }
-  (checkpoint_options(options), cancel, limit)
+  (checkpoint_options(options), mode, limit)
 }
 
 ///|
@@ -210,7 +231,7 @@ async fn serve_checkpoint_orders(
   directory : String,
   options : CheckpointOptions,
   directory_limit? : Int32,
-  cancel_stale_checks~ : Bool = false,
+  stale_mode~ : StaleMode = DiscardOnly,
 ) -> Unit {
   let {
     port,
@@ -229,7 +250,8 @@ async fn serve_checkpoint_orders(
       compile_directory_reader,
       live => run_checkpoint_orders(live, port, grpc_port, reject_conflicts),
       reject_stale_results=true,
-      cancel_stale_checks~,
+      cancel_stale_checks=stale_mode is Automatic,
+      manual_stale_cancellation=stale_mode is Manual,
       max_in_flight=limit,
       policy_timeout_ms=2000,
       requirement?,

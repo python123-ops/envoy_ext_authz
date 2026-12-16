@@ -4,11 +4,23 @@ priv struct CheckBatch {
   key : (UInt64, UInt64)
   mut pending : Int32
   idle : @cond_var.Cond
+  cancel_signal : @cond_var.Cond?
+  mut cancel_requested : Bool
 }
 
 ///|
-fn CheckBatch::new(key : (UInt64, UInt64)) -> CheckBatch {
-  { key, pending: 0, idle: @cond_var.Cond(), }
+fn CheckBatch::new(key : (UInt64, UInt64), manual~ : Bool) -> CheckBatch {
+  {
+    key,
+    pending: 0,
+    idle: @cond_var.Cond(),
+    cancel_signal: if manual {
+      Some(@cond_var.Cond())
+    } else {
+      None
+    },
+    cancel_requested: false,
+  }
 }
 
 ///|
@@ -25,7 +37,7 @@ fn AsyncResultGuard::current_batch(self : AsyncResultGuard) -> CheckBatch {
     if batch.pending > 0 {
       self.previous[batch.key] = batch
     }
-    self.current = CheckBatch::new(key)
+    self.current = CheckBatch::new(key, manual=self.manual)
   }
   self.current
 }
@@ -47,6 +59,7 @@ fn AsyncResultGuard::release_batch(
 /// admissions, replacements and withdrawals cannot add work to this handle.
 pub struct StaleChecks {
   priv batches : Array[CheckBatch]
+  priv manual : Bool
 }
 
 ///|
@@ -57,6 +70,26 @@ pub fn StaleChecks::pending(self : StaleChecks) -> Int32 {
     count += batch.pending
   }
   count
+}
+
+///|
+/// Request cooperative cancellation of this snapshot only. Returns None
+/// unless manual_stale_cancellation was enabled. The count covers pending
+/// checks newly signalled, even if cleanup is still running. Overlapping
+/// snapshots never signal a batch twice. Use wait to confirm completion.
+pub fn StaleChecks::request_cancel(self : StaleChecks) -> Int32? {
+  guard self.manual else { return None }
+  let mut count = 0
+  for batch in self.batches {
+    if batch.pending > 0 &&
+      !batch.cancel_requested &&
+      batch.cancel_signal is Some(signal) {
+      batch.cancel_requested = true
+      count += batch.pending
+      signal.broadcast()
+    }
+  }
+  Some(count)
 }
 
 ///|
@@ -82,7 +115,7 @@ pub async fn StaleChecks::wait(self : StaleChecks, timeout_ms~ : Int32) -> Bool 
 
 ///|
 /// Capture checks invalidated by service replacement or readiness withdrawal.
-/// Returns None unless reject_stale_results or cancel_stale_checks is enabled.
+/// Returns None unless result guarding or either cancellation mode is enabled.
 /// Waiting covers local policy cleanup, not response delivery or remote work.
 pub fn[T] ReloadableServer::stale_checks(
   self : ReloadableServer[T],
@@ -93,7 +126,7 @@ pub fn[T] ReloadableServer::stale_checks(
   for _, batch in g.previous {
     batches.push(batch)
   }
-  Some({ batches, })
+  Some({ batches, manual: g.manual, })
 }
 
 ///|

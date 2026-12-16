@@ -17,11 +17,11 @@ pub fn[T] ReloadableServer::discarded_results(
 
 ///|
 /// Count pending checks stopped by replacement or readiness withdrawal.
-/// None means the listener has not enabled cancel_stale_checks.
+/// None means neither immediate nor manual cancellation is enabled.
 pub fn[T] ReloadableServer::cancelled_stale_checks(
   self : ReloadableServer[T],
 ) -> UInt64? {
-  guard self.result_guard is Some(g) && g.replaced is Some(_) else {
+  guard self.result_guard is Some(g) && (g.replaced is Some(_) || g.manual) else {
     return None
   }
   Some(g.cancelled)
@@ -62,6 +62,8 @@ pub fn new_reloadable_server(
 /// evaluation invalidates both allow and deny responses with UNAVAILABLE.
 /// cancel_stale_checks also cancels pending evaluations and implies the
 /// result check. Capacity is held until the policy's cleanup completes.
+/// manual_stale_cancellation enables the result check and lets the caller
+/// request cancellation on a stale snapshot. Choose at most one mode.
 pub fn new_reloadable_async_server(
   initial : @authz.AsyncService,
   readiness? : Readiness,
@@ -70,13 +72,19 @@ pub fn new_reloadable_async_server(
   shared_capacity? : PolicyCapacity,
   reject_stale_results~ : Bool = false,
   cancel_stale_checks~ : Bool = false,
+  manual_stale_cancellation~ : Bool = false,
 ) -> ReloadableServer[@authz.AsyncService] raise AsyncServerConfigError {
+  if cancel_stale_checks && manual_stale_cancellation {
+    raise ConflictingStaleCancellationModes
+  }
   let mut current = initial
   let result_guard : AsyncResultGuard? = if reject_stale_results ||
-    cancel_stale_checks {
+    cancel_stale_checks ||
+    manual_stale_cancellation {
     Some({
       readiness,
-      current: CheckBatch::new((0UL, 0UL)),
+      manual: manual_stale_cancellation,
+      current: CheckBatch::new((0UL, 0UL), manual=manual_stale_cancellation),
       previous: Map([]),
       replacements: 0UL,
       discarded: 0UL,

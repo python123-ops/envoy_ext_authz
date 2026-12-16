@@ -89,6 +89,8 @@ pub fn new_versioned_server(
 /// With reject_stale_results, only installed revisions and readiness
 /// withdrawals invalidate pending decisions. Equal and older writes do not.
 /// cancel_stale_checks also requests cooperative cancellation of obsolete work.
+/// Use manual_stale_cancellation instead for explicit cancellation via
+/// stale_checks(). Both cancellation modes imply reject_stale_results.
 pub fn new_versioned_async_server(
   initial : @authz.AsyncService,
   revision~ : UInt64,
@@ -98,6 +100,7 @@ pub fn new_versioned_async_server(
   shared_capacity? : PolicyCapacity,
   reject_stale_results~ : Bool = false,
   cancel_stale_checks~ : Bool = false,
+  manual_stale_cancellation~ : Bool = false,
 ) -> VersionedServer[@authz.AsyncService] raise AsyncServerConfigError {
   let handle = new_reloadable_async_server(
     initial,
@@ -107,6 +110,7 @@ pub fn new_versioned_async_server(
     shared_capacity?,
     reject_stale_results~,
     cancel_stale_checks~,
+    manual_stale_cancellation~,
   )
   versioned(handle, revision)
 }

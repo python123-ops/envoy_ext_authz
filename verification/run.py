@@ -1302,7 +1302,7 @@ def is_reload_ack(line):
         b"applied", b"rejected", b"current", b"stale", b"conflict", b"base-mismatch", b"identity-mismatch",
         b"revision-required", b"identity-required", b"read-only", b"overloaded", b"queue-timeout",
         b"updates-drained", b"updates-pending", b"draining", b"ready", b"waiting",
-        b"stale-pending", b"stale-drained", b"stale-disabled",
+        b"stale-pending", b"stale-drained", b"stale-disabled", b"cancel-requested", b"no-cancel",
         b"threshold-regression", b"readiness-disabled", b"target-conflict", b"readiness-mode")
 
 
@@ -2044,15 +2044,19 @@ def verify_checkpoint_rollout(args, tmp, upstream, envoy):
         directory.mkdir()
         cases.extend(checkpoint_pool(args, directory, upstream, envoy, delayed=delayed))
     cases.extend(verify_pending_results(args, tmp, upstream, envoy))
-    cases.extend(verify_pending_results(args, tmp, upstream, envoy, cancel=True))
+    for mode in ("automatic", "manual"):
+        cases.extend(verify_pending_results(args, tmp, upstream, envoy, mode=mode))
     return cases
 
 
-def verify_pending_results(args, tmp, upstream, envoy, *, cancel=False):
-    directory = tmp / ("cancel-checkpoint" if cancel else "async-checkpoint")
+def verify_pending_results(args, tmp, upstream, envoy, *, mode="discard"):
+    directory = tmp / f"{mode}-checkpoint"
     directory.mkdir(mode=0o700)
     subprocess.run([str(args.server), "checkpoint-init", str(directory)], check=True)
-    flags = ["--cancel-stale-checks", "--max-in-flight", "1"] if cancel else []
+    flags = {"discard": [], "automatic": ["--cancel-stale-checks"],
+             "manual": ["--manual-stale-cancellation"]}[mode]
+    if flags:
+        flags.extend(["--max-in-flight", "1"])
     command = [str(args.server), "reload-checkpoint-async", str(directory), *flags, "19006",
                "--strict-revisions", "--ready-at-revision", "1"]
     config = yaml.safe_load(CONFIG.read_text())
@@ -2073,8 +2077,8 @@ def verify_pending_results(args, tmp, upstream, envoy, *, cancel=False):
         def update(line, ack):
             return send_reload_update(service, output, line.encode("ascii") + b"\n", ack.encode("ascii"))
 
-        if cancel:
-            return verify_stale_cancellation(upstream, backend, pool, update)
+        if mode != "discard":
+            return verify_stale_cancellation(upstream, backend, pool, update, manual=mode == "manual")
 
         def check(label, status, discarded, *, updates=(), lookup=True, reply=(200, b"acme")):
             backend.entries["/allow/alice"] = reply
@@ -2146,6 +2150,7 @@ def verify_stale_drain(upstream, backend, pool, update):
         cases.append({"case": label, "stale_pending": count, **(case or {}),
                       **({"snapshot_ack": ack} if ack else {})})
 
+    update("cancel-stale 7", "stale-disabled 7")
     for invalid in ("wait-stale", "wait-stale -1", "wait-stale 00", "wait-stale 2147483648", "wait-stale 1 2"):
         update(invalid, "rejected 7")
     before = upstream.requests
@@ -2186,7 +2191,7 @@ def verify_stale_drain(upstream, backend, pool, update):
     return cases
 
 
-def verify_stale_cancellation(upstream, backend, pool, update):
+def verify_stale_cancellation(upstream, backend, pool, update, *, manual):
     cases = []
     bob = {"path": "/tenants/other/orders/1", "headers": {"Authorization": "Bearer bob-demo"}}
 
@@ -2198,6 +2203,8 @@ def verify_stale_cancellation(upstream, backend, pool, update):
             if (response.status != 200 or lines.count(f"# TYPE {metric} counter") != 1
                     or [s for s in lines if s.startswith(metric)] != [f"{metric} {value}"]):
                 raise AssertionError(f"unexpected {metric} after {case['case']}")
+        if manual:
+            case = {**case, "case": "manual cancellation: " + case["case"], "manual_cancellation": True}
         cases.append({**case, "cancelled_stale_checks": cancelled, "max_in_flight": 1, **fields})
 
     def suspend(label, cancelled, change, *, restore=None):
@@ -2212,9 +2219,24 @@ def verify_stale_cancellation(upstream, backend, pool, update):
             if backend.lookups[start:] != ["/allow/alice"] or pending.done():
                 raise AssertionError("expected one suspended lookup and no spare capacity")
             ack = update(*change)
+            revision = int(ack.split()[-1])
+            controls = []
+            if manual:
+                controls.append(update("wait-stale 15", f"stale-pending {revision}"))
+                controls.append(update(f"cancel-stale {revision - 1}", f"base-mismatch {revision}"))
+                for invalid in ("cancel-stale", "cancel-stale -1", "cancel-stale 02",
+                                "cancel-stale 18446744073709551616", "cancel-stale 2 3"):
+                    update(invalid, f"rejected {revision}")
+                if pending.done() or backend.alice_resumed.acquire(blocking=False):
+                    raise AssertionError("a stale or malformed command interrupted the directory check")
+                controls.append(update("wait-stale 0", f"stale-pending {revision}"))
+                controls.append(update(f"cancel-stale {revision}", f"cancel-requested {revision}"))
+                controls.append(update("wait-stale 1000", f"stale-drained {revision}"))
+                controls.append(update(f"cancel-stale {revision}", f"no-cancel {revision}"))
             # The directory is still blocked. A policy timeout must not satisfy this check.
-            record(pending.result(timeout=3), cancelled, snapshot_ack=ack, directory_held=True)
-            update("wait-stale 0", f"stale-drained {ack.split()[-1]}")
+            record(pending.result(timeout=3), cancelled, snapshot_ack=ack, directory_held=True,
+                   **({"controls": controls} if manual else {}))
+            update("wait-stale 0", f"stale-drained {revision}")
             if restore:
                 record(verify_request(upstream, "a withdrawn listener still refuses Bob", 503, **bob),
                        cancelled)
@@ -2232,6 +2254,7 @@ def verify_stale_cancellation(upstream, backend, pool, update):
             raise AssertionError("directory did not resume")
 
     update("1 acme=alice,other=bob", "applied 1")
+    update("cancel-stale 1", "no-cancel 1" if manual else "stale-disabled 1")
     suspend("installed revocation cancels Alice", 1, ("2 other=bob", "applied 2"))
     record(verify_request(upstream, "revoked Alice cannot reuse the released slot to read orders", 403), 1)
     update("3 acme=alice,other=bob", "applied 3")

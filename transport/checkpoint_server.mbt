@@ -183,6 +183,8 @@ pub async fn[R] with_checkpoint_server(
 /// Enable reject_stale_results to discard decisions spanning an installed
 /// revision change or a withdrawal from readiness, even after recovery.
 /// cancel_stale_checks additionally cancels pending policies at these events.
+/// Use manual_stale_cancellation instead for explicit cancellation via
+/// stale_checks(). Both cancellation modes imply reject_stale_results.
 pub async fn[R] with_checkpoint_async_server(
   directory : String,
   build : (Bytes) -> @authz.AsyncService raise,
@@ -199,6 +201,7 @@ pub async fn[R] with_checkpoint_async_server(
   shared_capacity? : PolicyCapacity,
   reject_stale_results~ : Bool = false,
   cancel_stale_checks~ : Bool = false,
+  manual_stale_cancellation~ : Bool = false,
 ) -> R {
   with_checkpoint(
     directory,
@@ -213,6 +216,7 @@ pub async fn[R] with_checkpoint_async_server(
         shared_capacity?,
         reject_stale_results~,
         cancel_stale_checks~,
+        manual_stale_cancellation~,
       )
     },
     run,

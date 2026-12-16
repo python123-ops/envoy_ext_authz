@@ -17,7 +17,7 @@ python3 verification/run.py --demo --output _build/tenant-demo.json
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.58` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.58 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.58` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.59` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.59 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.59` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -559,9 +559,9 @@ SDK 在异步检查完成后、将响应交给 gRPC 发送前再次检查服务�
 
 取消依赖回调响应异步取消信号。同步计算或受 `protect_from_cancel` 保护的操作可能延迟退出。SDK 等回调清理完成后才释放监听器和共享预算中的名额。远端目录可能继续处理已经发出的查询。该机制无法撤回已发送的鉴权响应。
 
-调用 `live.cancelled_stale_checks()` 获取本监听器因策略替换或停止接流而取消的检查总数，未开启时返回 `None`。示例通过 `envoy_ext_authz_cancelled_stale_checks_total` 导出此值。若策略先完成，发送前检查发现结果已失效，只有 `discarded_results()` 增加。
+调用 `live.cancelled_stale_checks()` 获取本监听器因策略替换或停止接流而取消的检查总数，手动和自动取消均可统计。两种模式都未开启时返回 `None`。示例通过 `envoy_ext_authz_cancelled_stale_checks_total` 导出此值。若策略先完成，发送前检查发现结果已失效，只有 `discarded_results()` 增加。
 
-异步示例在目录参数后接受 `[--cancel-stale-checks] [--max-in-flight 上限]`，再接查询端口和其他检查点参数。上限默认为 64。以下命令使用已初始化的检查点目录，权限目录监听回环端口 19003。
+异步示例在目录参数后接受 `[--cancel-stale-checks | --manual-stale-cancellation] [--max-in-flight 上限]`，再接查询端口和其他检查点参数。上限默认为 64。以下命令使用已初始化的检查点目录，权限目录监听回环端口 19003。
 
 ```sh
 moon run examples/server --target native -- reload-checkpoint-async order-checkpoint --cancel-stale-checks --max-in-flight 1 19006 --ready-at-revision 1
@@ -583,7 +583,7 @@ if live.stale_checks() is Some(checks) {
 }
 ```
 
-- `new_reloadable_async_server`、`new_versioned_async_server` 和 `with_checkpoint_async_server` 启用 `reject_stale_results` 或 `cancel_stale_checks` 后支持此接口。同步服务或未启用保护的服务返回 `None`，无法据此判断是否已清理完毕。
+- `new_reloadable_async_server`、`new_versioned_async_server` 和 `with_checkpoint_async_server` 启用 `reject_stale_results`、`cancel_stale_checks` 或 `manual_stale_cancellation` 后支持此接口。同步服务或未启用保护的服务返回 `None`，无法据此判断是否已清理完毕。
 - `pending()` 返回这批检查中尚未退出的数量。等待范围包括此前多次替换或停止接流造成的失效检查。后续发布和新请求不会扩大范围。要确认下一次发布的清理进度，需重新调用 `stale_checks()`。
 - `wait` 的超时适用于整批检查。非正数立即查询，超时返回 `false`。超时或取消等待不会中止策略执行，可以用原句柄重试。多个等待者可以共享同一句柄。
 
@@ -592,6 +592,37 @@ if live.stale_checks() is Some(checks) {
 在 `reload-checkpoint-async` 的标准输入中发送 `wait-stale 0` 立即查询，或发送 `wait-stale 1000` 最多等待一秒。返回 `stale-pending` 或 `stale-drained`，后面的数字是已安装版本。同步示例返回 `stale-disabled`。控制命令串行执行，等待期间仍可处理鉴权请求。通过 `/metrics` 的 `envoy_ext_authz_stale_checks_pending` 可以查看采集时所有尚未退出的旧检查。
 
 运行 `--rollout-rounds 5` 时，脚本让 Alice 的第 7 版查询停在权限目录，确认 15 毫秒等待超时后依次发布第 8、9 版。5 轮中待清理数都保持为 1，Bob 均能按第 9 版读取订单。目录恢复后待清理数归零，Alice 的旧请求返回 503，重新请求返回 403，两次请求均未到达上游。[多版本和并发等待测试](transport/stale_checks_wbtest.mbt) · [五轮实测](verification/stale-check-drain-rounds.json) · [完整联调](verification/stale-check-drain-results.json)
+
+### 宽限期过后只取消快照里的旧检查
+
+如果多数检查能在几十毫秒内自行退出，偶尔才遇到慢查询，可以给旧检查留一段清理时间。创建异步服务时设置 `manual_stale_cancellation=true`，SDK 会丢弃已失效的结果，等调用方发出取消请求。手动模式默认关闭，与 `cancel_stale_checks=true` 同时使用会触发 `ConflictingStaleCancellationModes`。
+
+```moonbit
+if live.stale_checks() is Some(checks) {
+  if !checks.wait(timeout_ms=50) {
+    if checks.request_cancel() is Some(count) {
+      println(count)
+    }
+    if !checks.wait(timeout_ms=1000) {
+      println(checks.pending())
+    }
+  }
+}
+```
+
+`request_cancel()` 返回本次新发出取消信号的检查数。重复调用或使用重叠快照时，同一批检查只计一次。空快照返回 `Some(0)`，未开启手动模式返回 `None`。等待期间发生的后续撤权不会扩大原快照的范围。受保护的回调可能仍在执行，确认 `wait` 返回 `true` 后才能释放这批回调专用的资源。
+
+示例服务使用 `--manual-stale-cancellation` 启动。假设已安装第 2 版策略，部署程序可以依次向标准输入写入以下命令。
+
+| 命令 | 预期回复 | 含义 |
+|---|---|---|
+| `wait-stale 50` | `stale-pending 2` | 50 毫秒后仍有旧检查。若已返回 `stale-drained 2`，可跳过后续命令。 |
+| `cancel-stale 2` | `cancel-requested 2` | 当前版本匹配，已发出取消信号。没有需要新取消的检查时返回 `no-cancel 2`。 |
+| `wait-stale 1000` | `stale-drained 2` | 已确认本地清理结束。仍返回 `stale-pending` 时需继续等待。 |
+
+每条命令各自获取快照。版本不匹配时，`cancel-stale` 返回 `base-mismatch` 和当前版本。版本匹配但未开启手动模式时返回 `stale-disabled`。同一版本内也可能发生就绪状态变化，若须精确限定在最初等待的那批检查，请保留 SDK 句柄。
+
+真实 Envoy 联调将并发上限设为 1，每轮分别测试策略替换和停止接流。5 轮中，10 次等待均在 15 毫秒后返回仍有旧检查，错误版本的命令均未中止查询。手动取消后，Alice 的 10 次旧请求均返回 503，均未到达上游。权限目录仍未回复 Alice 时，Bob 的 10 次重试均返回 200。[快照与监听器隔离测试](transport/manual_cancellation_wbtest.mbt) · [五轮实测](verification/manual-stale-cancellation-rounds.json) · [完整联调](verification/manual-stale-cancellation-results.json)
 
 ### 防止迟到的更新恢复已撤销的权限
 

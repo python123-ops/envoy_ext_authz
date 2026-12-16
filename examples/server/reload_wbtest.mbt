@@ -142,13 +142,18 @@ test "exact readiness and startup identities can target different policy revisio
 ///|
 test "async checkpoint options preserve defaults and reject ambiguous capacity" {
   let (_, cancel, limit) = async_checkpoint_options([])
-  assert_false(cancel)
+  assert_true(cancel is DiscardOnly)
   assert_eq(limit, 64)
   let (options, enabled, configured) = async_checkpoint_options([
     "--cancel-stale-checks", "--max-in-flight", "1", "19006", "--ready-at-revision",
     "7",
   ])
-  assert_true(enabled)
+  assert_true(enabled is Automatic)
+  let (_, mode, slots) = async_checkpoint_options([
+    "--manual-stale-cancellation", "--max-in-flight", "3",
+  ])
+  assert_true(mode is Manual)
+  assert_eq(slots, 3)
   assert_eq(configured, 1)
   assert_eq(options.ready_at_revision, Some(7UL))
   for
@@ -158,6 +163,9 @@ test "async checkpoint options preserve defaults and reject ambiguous capacity" 
       ["--max-in-flight", "01"],
       ["--max-in-flight", "2147483648"],
       ["--cancel-stale-checks", "--cancel-stale-checks"],
+      ["--manual-stale-cancellation", "--manual-stale-cancellation"],
+      ["--cancel-stale-checks", "--manual-stale-cancellation"],
+      ["--manual-stale-cancellation", "--cancel-stale-checks"],
       ["--max-in-flight", "2", "--max-in-flight", "3"],
     ] {
     let rejected = try {

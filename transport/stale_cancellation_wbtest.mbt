@@ -160,6 +160,13 @@ async test "ignored writes, repeated readiness and failed publication leave susp
 
 ///|
 async test "a protected callback retains its slot until it can unwind" {
+  for manual in [false, true] {
+    check_protected_cancellation(manual~)
+  }
+}
+
+///|
+async fn check_protected_cancellation(manual~ : Bool) -> Unit {
   let entered = @async.Semaphore(1, initial_value=0)
   let release = @async.Semaphore(1, initial_value=0)
   let budget = PolicyCapacity::new(1)
@@ -182,7 +189,8 @@ async test "a protected callback retains its slot until it can unwind" {
   let live = new_reloadable_async_server(
     policy,
     shared_capacity=budget,
-    cancel_stale_checks=true,
+    cancel_stale_checks=!manual,
+    manual_stale_cancellation=manual,
     policy_timeout_ms=3000,
   )
   with_async_channel(live.server, (channel, _) => {
@@ -196,8 +204,14 @@ async test "a protected callback retains its slot until it can unwind" {
       let premature = cleaned
       let stale = live.stale_checks().unwrap()
       let pending = stale.pending()
+      let signalled = stale.request_cancel()
       let drained = stale.wait(timeout_ms=10)
+      let duplicate = live.stale_checks().unwrap().request_cancel()
+      let held = budget.snapshot().in_flight
       release.release()
+      assert_eq(signalled, if manual { Some(1) } else { None })
+      assert_eq(duplicate, if manual { Some(0) } else { None })
+      assert_eq(held, 1)
       assert_eq(pending, 1)
       assert_false(drained)
       assert_true(stale.wait(timeout_ms=1000))

@@ -13,19 +13,19 @@ pub fn mutual_tls(Bytes, Bytes, Bytes) -> @tls.Server raise MutualTlsError
 
 pub fn new_async_server(@envoy_ext_authz.AsyncService, policy_timeout_ms? : Int32, max_in_flight? : Int32, shared_capacity? : PolicyCapacity) -> @net.GrpcServer raise AsyncServerConfigError
 
-pub fn new_reloadable_async_server(@envoy_ext_authz.AsyncService, readiness? : Readiness, policy_timeout_ms? : Int32, max_in_flight? : Int32, shared_capacity? : PolicyCapacity, reject_stale_results? : Bool, cancel_stale_checks? : Bool) -> ReloadableServer[@envoy_ext_authz.AsyncService] raise AsyncServerConfigError
+pub fn new_reloadable_async_server(@envoy_ext_authz.AsyncService, readiness? : Readiness, policy_timeout_ms? : Int32, max_in_flight? : Int32, shared_capacity? : PolicyCapacity, reject_stale_results? : Bool, cancel_stale_checks? : Bool, manual_stale_cancellation? : Bool) -> ReloadableServer[@envoy_ext_authz.AsyncService] raise AsyncServerConfigError
 
 pub fn new_reloadable_server(@envoy_ext_authz.Service, readiness? : Readiness) -> ReloadableServer[@envoy_ext_authz.Service]
 
 pub fn new_server(@envoy_ext_authz.Service) -> @net.GrpcServer
 
-pub fn new_versioned_async_server(@envoy_ext_authz.AsyncService, revision~ : UInt64, readiness? : Readiness, policy_timeout_ms? : Int32, max_in_flight? : Int32, shared_capacity? : PolicyCapacity, reject_stale_results? : Bool, cancel_stale_checks? : Bool) -> VersionedServer[@envoy_ext_authz.AsyncService] raise AsyncServerConfigError
+pub fn new_versioned_async_server(@envoy_ext_authz.AsyncService, revision~ : UInt64, readiness? : Readiness, policy_timeout_ms? : Int32, max_in_flight? : Int32, shared_capacity? : PolicyCapacity, reject_stale_results? : Bool, cancel_stale_checks? : Bool, manual_stale_cancellation? : Bool) -> VersionedServer[@envoy_ext_authz.AsyncService] raise AsyncServerConfigError
 
 pub fn new_versioned_server(@envoy_ext_authz.Service, revision~ : UInt64, readiness? : Readiness) -> VersionedServer[@envoy_ext_authz.Service]
 
 pub async fn serve(@envoy_ext_authz.Service, host? : String, port? : Int32) -> Unit
 
-pub async fn[R] with_checkpoint_async_server(String, (Bytes) -> @envoy_ext_authz.AsyncService raise, async (CheckpointServer[@envoy_ext_authz.AsyncService]) -> R, requirement? : CheckpointRequirement, write_policy? : CheckpointWritePolicy, max_concurrent_updates? : Int32, update_queue_timeout_ms? : Int32, readiness? : Readiness, ready_at_revision? : UInt64, ready_at_identity? : PolicyIdentity, policy_timeout_ms? : Int32, max_in_flight? : Int32, shared_capacity? : PolicyCapacity, reject_stale_results? : Bool, cancel_stale_checks? : Bool) -> R
+pub async fn[R] with_checkpoint_async_server(String, (Bytes) -> @envoy_ext_authz.AsyncService raise, async (CheckpointServer[@envoy_ext_authz.AsyncService]) -> R, requirement? : CheckpointRequirement, write_policy? : CheckpointWritePolicy, max_concurrent_updates? : Int32, update_queue_timeout_ms? : Int32, readiness? : Readiness, ready_at_revision? : UInt64, ready_at_identity? : PolicyIdentity, policy_timeout_ms? : Int32, max_in_flight? : Int32, shared_capacity? : PolicyCapacity, reject_stale_results? : Bool, cancel_stale_checks? : Bool, manual_stale_cancellation? : Bool) -> R
 
 pub async fn[R] with_checkpoint_server(String, (Bytes) -> @envoy_ext_authz.Service raise, async (CheckpointServer[@envoy_ext_authz.Service]) -> R, requirement? : CheckpointRequirement, write_policy? : CheckpointWritePolicy, max_concurrent_updates? : Int32, update_queue_timeout_ms? : Int32, readiness? : Readiness, ready_at_revision? : UInt64, ready_at_identity? : PolicyIdentity) -> R
 
@@ -34,6 +34,7 @@ pub async fn[R] with_checkpoint_server(String, (Bytes) -> @envoy_ext_authz.Servi
 pub(all) suberror AsyncServerConfigError {
   InvalidPolicyTimeout
   InvalidMaxInFlight
+  ConflictingStaleCancellationModes
 }
 
 #derive(@debug.Debug)
@@ -273,6 +274,7 @@ pub struct StaleChecks {
   // private fields
 }
 pub fn StaleChecks::pending(Self) -> Int32
+pub fn StaleChecks::request_cancel(Self) -> Int32?
 pub async fn StaleChecks::wait(Self, timeout_ms~ : Int32) -> Bool
 
 pub struct VersionedServer[T] {

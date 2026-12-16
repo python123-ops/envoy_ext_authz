@@ -3,6 +3,7 @@
 pub(all) suberror AsyncServerConfigError {
   InvalidPolicyTimeout
   InvalidMaxInFlight
+  ConflictingStaleCancellationModes
 }
 
 ///|
@@ -18,6 +19,7 @@ priv struct AsyncResultGuard {
   previous : Map[(UInt64, UInt64), CheckBatch]
   mut replacements : UInt64
   mut discarded : UInt64
+  manual : Bool
   replaced : @cond_var.Cond?
   mut cancelled : UInt64
 }
@@ -37,27 +39,39 @@ async fn AsyncResultGuard::check(
   batch.pending += 1
   defer self.release_batch(batch)
   let (replacements, withdrawals) = batch.key
-  let outcome = if self.replaced is Some(replaced) {
+  let outcome = if self.manual || self.replaced is Some(_) {
     // Check the generation before waiting so an early broadcast cannot be lost.
     // Outer None means superseded. The inner None is a policy timeout.
     let pending : Result[Bytes, @authz.CheckError]?? = @async.with_task_group(group => {
-      if self.replacements != replacements ||
-        (readiness is Some(gate) && gate.withdrawals != withdrawals) {
-        return None
-      }
-      group.spawn_bg(no_wait=true, () => {
-        while self.replacements == replacements {
-          replaced.wait()
+      if batch.cancel_signal is Some(signal) {
+        if batch.cancel_requested {
+          return None
         }
-        group.return_immediately(None)
-      })
-      if readiness is Some(gate) {
         group.spawn_bg(no_wait=true, () => {
-          while gate.withdrawals == withdrawals {
-            gate.withdrawn.wait()
+          while !batch.cancel_requested {
+            signal.wait()
           }
           group.return_immediately(None)
         })
+      } else if self.replaced is Some(replaced) {
+        if self.replacements != replacements ||
+          (readiness is Some(gate) && gate.withdrawals != withdrawals) {
+          return None
+        }
+        group.spawn_bg(no_wait=true, () => {
+          while self.replacements == replacements {
+            replaced.wait()
+          }
+          group.return_immediately(None)
+        })
+        if readiness is Some(gate) {
+          group.spawn_bg(no_wait=true, () => {
+            while gate.withdrawals == withdrawals {
+              gate.withdrawn.wait()
+            }
+            group.return_immediately(None)
+          })
+        }
       }
       Some(timed_policy(service, request, timeout_ms))
     })
