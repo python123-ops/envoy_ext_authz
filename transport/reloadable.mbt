@@ -16,8 +16,20 @@ pub fn[T] ReloadableServer::discarded_results(
 }
 
 ///|
-/// Replace the service for subsequent checks. Calls already executing keep
-/// their captured service through authorization and response validation.
+/// Count pending checks stopped by replacement or readiness withdrawal.
+/// None means the listener has not enabled cancel_stale_checks.
+pub fn[T] ReloadableServer::cancelled_stale_checks(
+  self : ReloadableServer[T],
+) -> UInt64? {
+  guard self.result_guard is Some(g) && g.replaced is Some(_) else {
+    return None
+  }
+  Some(g.cancelled)
+}
+
+///|
+/// Replace the service for subsequent checks. Existing calls either finish
+/// with their captured service or receive cancellation when opted in.
 pub fn[T] ReloadableServer::replace_service(
   self : ReloadableServer[T],
   next : T,
@@ -25,6 +37,9 @@ pub fn[T] ReloadableServer::replace_service(
   (self.set_service)(next)
   if self.result_guard is Some(g) {
     g.replacements += 1UL
+    if g.replaced is Some(signal) {
+      signal.broadcast()
+    }
   }
 }
 
@@ -45,6 +60,8 @@ pub fn new_reloadable_server(
 /// versions share the server's readiness, concurrency limit and timeout.
 /// With reject_stale_results, a replacement or readiness withdrawal during
 /// evaluation invalidates both allow and deny responses with UNAVAILABLE.
+/// cancel_stale_checks also cancels pending evaluations and implies the
+/// result check. Capacity is held until the policy's cleanup completes.
 pub fn new_reloadable_async_server(
   initial : @authz.AsyncService,
   readiness? : Readiness,
@@ -52,10 +69,21 @@ pub fn new_reloadable_async_server(
   max_in_flight~ : Int32 = default_max_in_flight,
   shared_capacity? : PolicyCapacity,
   reject_stale_results~ : Bool = false,
+  cancel_stale_checks~ : Bool = false,
 ) -> ReloadableServer[@authz.AsyncService] raise AsyncServerConfigError {
   let mut current = initial
-  let result_guard : AsyncResultGuard? = if reject_stale_results {
-    Some({ replacements: 0UL, discarded: 0UL, })
+  let result_guard : AsyncResultGuard? = if reject_stale_results ||
+    cancel_stale_checks {
+    Some({
+      replacements: 0UL,
+      discarded: 0UL,
+      cancelled: 0UL,
+      replaced: if cancel_stale_checks {
+        Some(@cond_var.Cond())
+      } else {
+        None
+      },
+    })
   } else {
     None
   }

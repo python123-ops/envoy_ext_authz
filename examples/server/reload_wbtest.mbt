@@ -140,6 +140,37 @@ test "exact readiness and startup identities can target different policy revisio
 }
 
 ///|
+test "async checkpoint options preserve defaults and reject ambiguous capacity" {
+  let (_, cancel, limit) = async_checkpoint_options([])
+  assert_false(cancel)
+  assert_eq(limit, 64)
+  let (options, enabled, configured) = async_checkpoint_options([
+    "--cancel-stale-checks", "--max-in-flight", "1", "19006", "--ready-at-revision",
+    "7",
+  ])
+  assert_true(enabled)
+  assert_eq(configured, 1)
+  assert_eq(options.ready_at_revision, Some(7UL))
+  for
+    args in [
+      ["--max-in-flight"],
+      ["--max-in-flight", "0"],
+      ["--max-in-flight", "01"],
+      ["--max-in-flight", "2147483648"],
+      ["--cancel-stale-checks", "--cancel-stale-checks"],
+      ["--max-in-flight", "2", "--max-in-flight", "3"],
+    ] {
+    let rejected = try {
+      ignore(async_checkpoint_options(args))
+      false
+    } catch {
+      _ => true
+    }
+    assert_true(rejected)
+  }
+}
+
+///|
 test "checkpoint replicas can use distinct query and gRPC ports" {
   assert_eq(checkpoint_options([]).grpc_port, 19001)
   let options = checkpoint_options([

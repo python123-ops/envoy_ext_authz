@@ -45,6 +45,14 @@ pub fn[T] VersionedServer::discarded_results(
 }
 
 ///|
+/// Count stale checks cancelled across installed revisions on this listener.
+pub fn[T] VersionedServer::cancelled_stale_checks(
+  self : VersionedServer[T],
+) -> UInt64? {
+  self.policy.handle.cancelled_stale_checks()
+}
+
+///|
 /// Install the proposed service only when its revision is greater. An equal
 /// revision returns AlreadyCurrent without comparing service contents.
 /// Comparison and installation run synchronously on the server's event loop.
@@ -80,6 +88,7 @@ pub fn new_versioned_server(
 /// retain the server's readiness, concurrency limit and timeout.
 /// With reject_stale_results, only installed revisions and readiness
 /// withdrawals invalidate pending decisions. Equal and older writes do not.
+/// cancel_stale_checks also requests cooperative cancellation of obsolete work.
 pub fn new_versioned_async_server(
   initial : @authz.AsyncService,
   revision~ : UInt64,
@@ -88,6 +97,7 @@ pub fn new_versioned_async_server(
   max_in_flight~ : Int32 = default_max_in_flight,
   shared_capacity? : PolicyCapacity,
   reject_stale_results~ : Bool = false,
+  cancel_stale_checks~ : Bool = false,
 ) -> VersionedServer[@authz.AsyncService] raise AsyncServerConfigError {
   let handle = new_reloadable_async_server(
     initial,
@@ -96,6 +106,7 @@ pub fn new_versioned_async_server(
     max_in_flight~,
     shared_capacity?,
     reject_stale_results~,
+    cancel_stale_checks~,
   )
   versioned(handle, revision)
 }

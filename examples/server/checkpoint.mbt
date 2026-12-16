@@ -181,10 +181,27 @@ async fn[T] checkpoint_reply(
 }
 
 ///|
+fn async_checkpoint_options(
+  args : ArrayView[String],
+) -> (CheckpointOptions, Bool, Int32) raise {
+  let (rest, cancel) = match args {
+    ["--cancel-stale-checks", .. rest] => (rest, true)
+    _ => (args, false)
+  }
+  let (options, limit) = match rest {
+    ["--max-in-flight", value, .. tail] =>
+      (tail, positive_checkpoint_option(value))
+    _ => (rest, 64)
+  }
+  (checkpoint_options(options), cancel, limit)
+}
+
+///|
 async fn serve_checkpoint_orders(
   directory : String,
   options : CheckpointOptions,
-  use_directory~ : Bool = false,
+  directory_limit? : Int32,
+  cancel_stale_checks~ : Bool = false,
 ) -> Unit {
   let {
     port,
@@ -197,12 +214,14 @@ async fn serve_checkpoint_orders(
     ready_at_identity,
     requirement,
   } = options
-  if use_directory {
+  if directory_limit is Some(limit) {
     @transport.with_checkpoint_async_server(
       directory,
       compile_directory_reader,
       live => run_checkpoint_orders(live, port, grpc_port, reject_conflicts),
       reject_stale_results=true,
+      cancel_stale_checks~,
+      max_in_flight=limit,
       policy_timeout_ms=2000,
       requirement?,
       write_policy~,
@@ -266,5 +285,6 @@ async fn[T] run_checkpoint_orders(
     metrics=() => live.update_metrics(),
     readiness=() => live.revision_readiness(),
     discarded=() => live.discarded_results(),
+    cancelled=() => live.cancelled_stale_checks(),
   )
 }

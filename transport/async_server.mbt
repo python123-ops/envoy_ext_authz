@@ -15,6 +15,8 @@ let default_max_in_flight : Int32 = 64
 priv struct AsyncResultGuard {
   mut replacements : UInt64
   mut discarded : UInt64
+  replaced : @cond_var.Cond?
+  mut cancelled : UInt64
 }
 
 ///|
@@ -33,7 +35,40 @@ async fn AsyncResultGuard::check(
     Some(gate) => gate.withdrawals
     None => 0UL
   }
-  let response = timed_check(service, ctx, request, timeout_ms)
+  let outcome = if self.replaced is Some(replaced) {
+    // Check the generation before waiting so an early broadcast cannot be lost.
+    // Outer None means superseded. The inner None is a policy timeout.
+    let pending : Result[Bytes, @authz.CheckError]?? = @async.with_task_group(group => {
+      if self.replacements != replacements ||
+        (readiness is Some(gate) && gate.withdrawals != withdrawals) {
+        return None
+      }
+      group.spawn_bg(no_wait=true, () => {
+        while self.replacements == replacements {
+          replaced.wait()
+        }
+        group.return_immediately(None)
+      })
+      if readiness is Some(gate) {
+        group.spawn_bg(no_wait=true, () => {
+          while gate.withdrawals == withdrawals {
+            gate.withdrawn.wait()
+          }
+          group.return_immediately(None)
+        })
+      }
+      Some(timed_policy(service, request, timeout_ms))
+    })
+    guard pending is Some(result) else {
+      self.cancelled += 1UL
+      ctx.fail(@wire.Status::Unavailable.code(), "authorization policy changed")
+      return None
+    }
+    result
+  } else {
+    timed_policy(service, request, timeout_ms)
+  }
+  let response = finish_policy(ctx, outcome)
   guard response is Some(_) else { return None }
   if replacements != self.replacements ||
     (readiness is Some(gate) && withdrawals != gate.withdrawals) {
@@ -45,12 +80,11 @@ async fn AsyncResultGuard::check(
 }
 
 ///|
-async fn timed_check(
+async fn timed_policy(
   service : @authz.AsyncService,
-  ctx : @stream.RpcContext,
   request : Bytes,
   timeout_ms : Int32,
-) -> Bytes? {
+) -> Result[Bytes, @authz.CheckError]? {
   let started = @bench.monotonic_clock_start()
   let result : Result[Bytes, @authz.CheckError]? = @async.with_timeout_opt(
     timeout_ms,
@@ -59,7 +93,19 @@ async fn timed_check(
   // A synchronous section of an async callback can delay the timer.
   // Check the service's own budget again before accepting its result.
   let elapsed_us = @bench.monotonic_clock_end(started)
-  guard result is Some(checked) && elapsed_us < timeout_ms.to_double() * 1000.0 else {
+  if elapsed_us < timeout_ms.to_double() * 1000.0 {
+    result
+  } else {
+    None
+  }
+}
+
+///|
+fn finish_policy(
+  ctx : @stream.RpcContext,
+  result : Result[Bytes, @authz.CheckError]?,
+) -> Bytes? {
+  guard result is Some(checked) else {
     ctx.fail(
       @wire.Status::DeadlineExceeded.code(),
       "authorization policy timed out",
@@ -139,7 +185,11 @@ fn make_async_server(
         }
         let service = current_service()
         match result_guard {
-          None => timed_check(service, ctx, requests[0], policy_timeout_ms)
+          None =>
+            finish_policy(
+              ctx,
+              timed_policy(service, requests[0], policy_timeout_ms),
+            )
           Some(g) =>
             g.check(readiness, service, ctx, requests[0], policy_timeout_ms)
         }

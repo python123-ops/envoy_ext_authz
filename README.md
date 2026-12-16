@@ -17,7 +17,7 @@ python3 verification/run.py --demo --output _build/tenant-demo.json
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.56` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.56 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.56` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.57` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.57 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.57` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -547,6 +547,28 @@ SDK 在异步检查完成后、将响应交给 gRPC 发送前再次检查服务�
 
 运行下文的 `--rollout-rounds 5` 会额外启动异步服务和测试目录。脚本在目录收到请求后暂停回复，确认更新回执后再放行回复。5 轮共验证 50 次异步请求，其中 15 个旧放行结果和 5 个旧拒绝结果被丢弃。这 20 次请求均返回 503，上游收到 0 次请求。[异步测试](transport/async_result_guard_wbtest.mbt) · [五轮实测](verification/async-result-guard-rounds.json) · [完整联调](verification/async-result-guard-results.json)
 
+### 撤权后取消仍在等待的权限查询
+
+当权限目录响应较慢时，即使 SDK 最终会丢弃旧结果，请求也可能占用最后一个并发名额。在 `new_reloadable_async_server`、`new_versioned_async_server` 或 `with_checkpoint_async_server` 中设置 `cancel_stale_checks=true`，策略替换或服务从就绪转为未就绪时，SDK 会请求取消仍在执行的旧检查。此选项默认关闭，开启时同时启用发送前的结果检查。
+
+| 等待期间发生的事件 | 启用取消后的处理 |
+|---|---|
+| 安装新策略，或手动、自动停止接流 | 取消旧检查并返回 gRPC `UNAVAILABLE`。立即恢复就绪也不会恢复旧检查。 |
+| 重复发布、低版本更新、检查点写入失败、重复确认就绪 | 继续等待原策略。 |
+| 策略超时或调用方断开 | 按原有超时和连接取消逻辑处理，不增加撤权取消计数。 |
+
+取消依赖回调响应异步取消信号。同步计算或受 `protect_from_cancel` 保护的操作可能延迟退出。SDK 等回调清理完成后才释放监听器和共享预算中的名额。远端目录可能继续处理已经发出的查询。该机制无法撤回已发送的鉴权响应。
+
+调用 `live.cancelled_stale_checks()` 获取本监听器因策略替换或停止接流而取消的检查总数，未开启时返回 `None`。示例通过 `envoy_ext_authz_cancelled_stale_checks_total` 导出此值。若策略先完成，发送前检查发现结果已失效，只有 `discarded_results()` 增加。
+
+异步示例在目录参数后接受 `[--cancel-stale-checks] [--max-in-flight 上限]`，再接查询端口和其他检查点参数。上限默认为 64。以下命令使用已初始化的检查点目录，权限目录监听回环端口 19003。
+
+```sh
+moon run examples/server --target native -- reload-checkpoint-async order-checkpoint --cancel-stale-checks --max-in-flight 1 19006 --ready-at-revision 1
+```
+
+使用 `python3 verification/run.py --rollout-rounds 5 --output checkpoint-rollout.json` 可自动启动所需服务。取消测试将并发上限设为 1，在 Alice 等待目录回复时请求 Bob 的订单，确认名额已满。随后安装撤权策略，或先停止接流再恢复。5 轮共 45 次请求，10 次旧检查均返回 503，上游收到 0 次。目录仍未回复 Alice 时，Bob 的 10 次重试均返回 200，上游读到的身份均为 Bob。[原生边界测试](transport/stale_cancellation_wbtest.mbt) · [五轮数据](verification/stale-cancellation-rounds.json) · [完整联调](verification/stale-cancellation-results.json)
+
 ### 防止迟到的更新恢复已撤销的权限
 
 若配置订阅会重试或乱序投递，用 `new_versioned_server(initial, revision=...)` 或 `new_versioned_async_server` 启动服务。由可信配置源为每份完整策略分配严格递增的 `UInt64` 版本号。订阅方准备好策略后调用 `replace_if_newer`，通过 `current_revision()` 查询当前版本。
@@ -664,7 +686,7 @@ moon run examples/server --target native -- reload-checkpoint order-checkpoint 1
 
 通过 `curl -fsS http://127.0.0.1:19006/checkpoint-readiness` 可以读取 `waiting 6 7` 或 `ready 7 7`，依次表示状态、已安装版本和接流所需的最低版本。未启用时返回 `disabled`。SDK 的 `live.revision_readiness()` 返回对应快照或 `None`。
 
-下一次发布前，部署程序可以在控制通道提交 `ready-at 8`，或调用 `live.raise_ready_revision(8UL)`。如果当前版本低于新门槛，后续请求立即停止进入策略。已接收的异步请求继续执行，开启 `reject_stale_results` 时会丢弃这些请求的策略结果。重复设置相同门槛有效，降低门槛会返回 `ReadyRevisionRegression`。编译失败、写入失败和排队中的候选都不会改变已安装版本。
+下一次发布前，部署程序可以在控制通道提交 `ready-at 8`，或调用 `live.raise_ready_revision(8UL)`。如果当前版本低于新门槛，后续请求立即停止进入策略。已接收的异步请求默认继续执行，开启 `reject_stale_results` 时会丢弃旧结果，开启 `cancel_stale_checks` 时还会请求取消正在执行的旧检查。重复设置相同门槛有效，降低门槛会返回 `ReadyRevisionRegression`。编译失败、写入失败和排队中的候选都不会改变已安装版本。
 
 接流门槛只在当前实例生效，重启时应从可信发布记录重新指定。只读或已停止更新的实例若落后于门槛，需要重新打开符合要求的检查点才能接流。[版本就绪测试](transport/checkpoint_readiness_wbtest.mbt) · [Envoy 健康检查与重启结果](verification/checkpoint-readiness-results.json)
 

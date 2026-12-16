@@ -24,6 +24,14 @@ pub fn[T] CheckpointServer::discarded_results(
 }
 
 ///|
+/// Count stale checks cancelled since startup, or None if disabled.
+pub fn[T] CheckpointServer::cancelled_stale_checks(
+  self : CheckpointServer[T],
+) -> UInt64? {
+  self.live.cancelled_stale_checks()
+}
+
+///|
 /// Return revision and payload digest from a single committed snapshot.
 pub fn[T] CheckpointServer::current_identity(
   self : CheckpointServer[T],
@@ -174,6 +182,7 @@ pub async fn[R] with_checkpoint_server(
 /// The write policy applies to all calls to apply within this callback.
 /// Enable reject_stale_results to discard decisions spanning an installed
 /// revision change or a withdrawal from readiness, even after recovery.
+/// cancel_stale_checks additionally cancels pending policies at these events.
 pub async fn[R] with_checkpoint_async_server(
   directory : String,
   build : (Bytes) -> @authz.AsyncService raise,
@@ -189,6 +198,7 @@ pub async fn[R] with_checkpoint_async_server(
   max_in_flight~ : Int32 = default_max_in_flight,
   shared_capacity? : PolicyCapacity,
   reject_stale_results~ : Bool = false,
+  cancel_stale_checks~ : Bool = false,
 ) -> R {
   with_checkpoint(
     directory,
@@ -202,6 +212,7 @@ pub async fn[R] with_checkpoint_async_server(
         max_in_flight~,
         shared_capacity?,
         reject_stale_results~,
+        cancel_stale_checks~,
       )
     },
     run,

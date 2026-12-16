@@ -75,6 +75,7 @@ async fn run_versioned_listener(
   metrics? : () -> @transport.CheckpointMetricsSnapshot,
   readiness? : () -> @transport.CheckpointReadinessSnapshot?,
   discarded? : () -> UInt64?,
+  cancelled? : () -> UInt64?,
 ) -> Unit {
   if port is Some(p) {
     tasks.push(() => {
@@ -95,6 +96,14 @@ async fn run_versioned_listener(
               $|# HELP envoy_ext_authz_discarded_results_total Async policy results discarded after replacement or withdrawal.
               $|# TYPE envoy_ext_authz_discarded_results_total counter
               $|envoy_ext_authz_discarded_results_total \{n}
+              $|
+            )
+          }
+          if cancelled is Some(count) && count() is Some(n) {
+            updates += (
+              $|# HELP envoy_ext_authz_cancelled_stale_checks_total Async checks cancelled after replacement or withdrawal.
+              $|# TYPE envoy_ext_authz_cancelled_stale_checks_total counter
+              $|envoy_ext_authz_cancelled_stale_checks_total \{n}
               $|
             )
           }

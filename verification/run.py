@@ -90,6 +90,7 @@ class DirectoryHandler(BaseHTTPRequestHandler):
         if self.path == "/allow/alice" and not directory.release_alice.is_set():
             directory.alice_waiting.release()
             directory.release_alice.wait(directory.hold_timeout)
+            directory.alice_resumed.release()
         status, body = directory.entries.get(self.path, (404, b""))
         self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
@@ -111,6 +112,7 @@ def permission_directory(hold_timeout=3):
         directory.hold_timeout = hold_timeout
         directory.received_credentials = False
         directory.alice_waiting = threading.Semaphore(0)
+        directory.alice_resumed = threading.Semaphore(0)
         directory.release_alice = threading.Event()
         directory.release_alice.set()
         worker = threading.Thread(target=directory.serve_forever, daemon=True)
@@ -2039,14 +2041,16 @@ def verify_checkpoint_rollout(args, tmp, upstream, envoy):
         directory.mkdir()
         cases.extend(checkpoint_pool(args, directory, upstream, envoy, delayed=delayed))
     cases.extend(verify_pending_results(args, tmp, upstream, envoy))
+    cases.extend(verify_pending_results(args, tmp, upstream, envoy, cancel=True))
     return cases
 
 
-def verify_pending_results(args, tmp, upstream, envoy):
-    directory = tmp / "async-checkpoint"
+def verify_pending_results(args, tmp, upstream, envoy, *, cancel=False):
+    directory = tmp / ("cancel-checkpoint" if cancel else "async-checkpoint")
     directory.mkdir(mode=0o700)
     subprocess.run([str(args.server), "checkpoint-init", str(directory)], check=True)
-    command = [str(args.server), "reload-checkpoint-async", str(directory), "19006",
+    flags = ["--cancel-stale-checks", "--max-in-flight", "1"] if cancel else []
+    command = [str(args.server), "reload-checkpoint-async", str(directory), *flags, "19006",
                "--strict-revisions", "--ready-at-revision", "1"]
     config = yaml.safe_load(CONFIG.read_text())
     manager = config["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
@@ -2065,6 +2069,9 @@ def verify_pending_results(args, tmp, upstream, envoy):
 
         def update(line, ack):
             return send_reload_update(service, output, line.encode("ascii") + b"\n", ack.encode("ascii"))
+
+        if cancel:
+            return verify_stale_cancellation(upstream, backend, pool, update)
 
         def check(label, status, discarded, *, updates=(), lookup=True, reply=(200, b"acme")):
             backend.entries["/allow/alice"] = reply
@@ -2118,6 +2125,62 @@ def verify_pending_results(args, tmp, upstream, envoy):
               updates=[("7 acme=alice", "applied 7")])
         check("fresh checks succeed after multiple invalidations", 200, 4)
         check_readiness_metrics(19006, "minimum", "ready", {"behind": 1})
+    return cases
+
+
+def verify_stale_cancellation(upstream, backend, pool, update):
+    cases = []
+    bob = {"path": "/tenants/other/orders/1", "headers": {"Authorization": "Bearer bob-demo"}}
+
+    def record(case, cancelled, **fields):
+        response, body = fetch_admin_text("/metrics")
+        lines = body.decode("ascii").splitlines()
+        for suffix, value in (("cancelled_stale_checks", cancelled), ("discarded_results", 0)):
+            metric = f"envoy_ext_authz_{suffix}_total"
+            if (response.status != 200 or lines.count(f"# TYPE {metric} counter") != 1
+                    or [s for s in lines if s.startswith(metric)] != [f"{metric} {value}"]):
+                raise AssertionError(f"unexpected {metric} after {case['case']}")
+        cases.append({**case, "cancelled_stale_checks": cancelled, "max_in_flight": 1, **fields})
+
+    def suspend(label, cancelled, change, *, restore=None):
+        backend.release_alice.clear()
+        start = len(backend.lookups)
+        pending = pool.submit(verify_request, upstream, label, 503)
+        try:
+            if not backend.alice_waiting.acquire(timeout=2):
+                raise AssertionError("Alice did not reach the directory")
+            record(verify_request(upstream, f"{label}: Bob sees a full listener", 503, **bob),
+                   cancelled - 1)
+            if backend.lookups[start:] != ["/allow/alice"] or pending.done():
+                raise AssertionError("expected one suspended lookup and no spare capacity")
+            ack = update(*change)
+            # The directory is still blocked. A policy timeout must not satisfy this check.
+            record(pending.result(timeout=3), cancelled, snapshot_ack=ack, directory_held=True)
+            if restore:
+                record(verify_request(upstream, "a withdrawn listener still refuses Bob", 503, **bob),
+                       cancelled)
+                update(*restore)
+            record(verify_request(upstream, f"{label}: Bob reuses the slot before Alice resumes", 200,
+                                  user="bob", upstream_authorization=False, **bob),
+                   cancelled, directory_held=True)
+            if backend.lookups[start:] != ["/allow/alice", "/allow/bob"] or backend.received_credentials:
+                raise AssertionError("unexpected directory traffic after cancellation")
+            if backend.alice_resumed.acquire(blocking=False):
+                raise AssertionError("directory resumed before capacity was reused")
+        finally:
+            backend.release_alice.set()
+        if not backend.alice_resumed.acquire(timeout=2):
+            raise AssertionError("directory did not resume")
+
+    update("1 acme=alice,other=bob", "applied 1")
+    suspend("installed revocation cancels Alice", 1, ("2 other=bob", "applied 2"))
+    record(verify_request(upstream, "revoked Alice cannot reuse the released slot to read orders", 403), 1)
+    update("3 acme=alice,other=bob", "applied 3")
+    suspend("readiness withdrawal cancels Alice", 2, ("ready-at 4", "waiting 3"),
+            restore=("4 acme=alice,other=bob", "applied 4"))
+    record(verify_request(upstream, "a fresh directory lookup works after cancellation", 200,
+                          user="alice", upstream_authorization=False), 2)
+    check_readiness_metrics(19006, "minimum", "ready", {"behind": 1})
     return cases
 
 

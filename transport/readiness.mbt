@@ -5,6 +5,7 @@ pub struct Readiness {
   priv health : @health.HealthService
   priv mut retired : Bool
   priv mut withdrawals : UInt64
+  priv withdrawn : @cond_var.Cond
   priv mut not_ready_rejected : UInt64
   priv mut retired_rejected : UInt64
   priv on_not_ready : (() -> Unit)?
@@ -101,6 +102,7 @@ fn new_readiness(on_not_ready? : () -> Unit) -> Readiness {
     health: @health.HealthService::new(),
     retired: false,
     withdrawals: 0UL,
+    withdrawn: @cond_var.Cond(),
     not_ready_rejected: 0UL,
     retired_rejected: 0UL,
     on_not_ready,
@@ -118,6 +120,7 @@ pub fn Readiness::set_ready(self : Readiness, ready : Bool) -> Unit {
   }
   if !ready && self.state() is Ready {
     self.withdrawals += 1UL
+    self.withdrawn.broadcast()
   }
   let status : @health.ServingStatus = if ready { Serving } else { NotServing }
   self.health.set_status("", status)
@@ -126,8 +129,8 @@ pub fn Readiness::set_ready(self : Readiness, ready : Bool) -> Unit {
 
 ///|
 /// Permanently withdraw this handle and all listeners sharing it from service.
-/// Subsequent readiness updates have no effect. Admitted checks continue, and
-/// the owner can close the listener after traffic has drained.
+/// Subsequent readiness updates have no effect. Listeners configured with
+/// cancel_stale_checks also request cancellation of admitted checks.
 pub fn Readiness::retire(self : Readiness) -> Unit {
   self.set_ready(false)
   self.retired = true
@@ -137,7 +140,7 @@ pub fn Readiness::retire(self : Readiness) -> Unit {
 /// Withdraw this readiness handle permanently and wait for the supplied shared
 /// policy budget. Use the same readiness and budget on all participating
 /// listeners. A nonpositive timeout checks occupancy immediately. False means
-/// the wait expired with work outstanding. Admitted policies continue running.
+/// the wait expired with work outstanding, including cancellation cleanup.
 pub async fn Readiness::retire_and_wait(
   self : Readiness,
   budget : PolicyCapacity,
