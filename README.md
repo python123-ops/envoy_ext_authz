@@ -17,7 +17,7 @@ python3 verification/run.py --demo --output _build/tenant-demo.json
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.59` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.59 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.59` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.60` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.60 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.60` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -620,9 +620,39 @@ if live.stale_checks() is Some(checks) {
 | `cancel-stale 2` | `cancel-requested 2` | 当前版本匹配，已发出取消信号。没有需要新取消的检查时返回 `no-cancel 2`。 |
 | `wait-stale 1000` | `stale-drained 2` | 已确认本地清理结束。仍返回 `stale-pending` 时需继续等待。 |
 
-每条命令各自获取快照。版本不匹配时，`cancel-stale` 返回 `base-mismatch` 和当前版本。版本匹配但未开启手动模式时返回 `stale-disabled`。同一版本内也可能发生就绪状态变化，若须精确限定在最初等待的那批检查，请保留 SDK 句柄。
+每条命令各自获取快照。版本不匹配时，`cancel-stale` 返回 `base-mismatch` 和当前版本。版本匹配但未开启手动模式时返回 `stale-disabled`。同一版本内也可能发生就绪状态变化，若须精确限定在最初等待的那批检查，请保留 SDK 句柄或使用下文的 `drain-stale` 命令。
 
 真实 Envoy 联调将并发上限设为 1，每轮分别测试策略替换和停止接流。5 轮中，10 次等待均在 15 毫秒后返回仍有旧检查，错误版本的命令均未中止查询。手动取消后，Alice 的 10 次旧请求均返回 503，均未到达上游。权限目录仍未回复 Alice 时，Bob 的 10 次重试均返回 200。[快照与监听器隔离测试](transport/manual_cancellation_wbtest.mbt) · [五轮实测](verification/manual-stale-cancellation-rounds.json) · [完整联调](verification/manual-stale-cancellation-results.json)
+
+### 用同一份快照等待、取消并确认清理
+
+如果部署程序分三次获取快照，等待期间新失效的请求也可能被取消。启用 `manual_stale_cancellation=true` 后，可以用 `drain` 在一份快照上完成三个步骤。下面的调用先给旧检查 50 毫秒自行结束，再向仍在执行的检查请求取消，最后最多等 1000 毫秒确认本地清理。
+
+```moonbit
+if live.stale_checks() is Some(checks) {
+  if checks.drain(grace_ms=50, cleanup_ms=1000) is Some(report) {
+    println(report.signalled)
+    if report.remaining > 0 {
+      println(checks.wait(timeout_ms=1000))
+    }
+  }
+}
+```
+
+- `initial` 是调用开始时快照中仍未退出的检查数。`signalled` 是本次新发出取消信号的检查数，已收到信号的检查不会重复计数。实际取消数由 `cancelled_stale_checks()` 统计。
+- `remaining` 是返回时仍未完成本地清理的检查数。只有它为 0，才能确认这份快照已清空。若仍有任务在清理，可保留原句柄再次调用 `wait`。
+- 两段时间分别计算，每段由整批检查共用。SDK 把非正值视为立即查询。宽限期内取消等待不会发出信号，清理阶段取消等待也无法撤回已发出的信号。未开启手动模式时，`drain` 立即返回 `None`。
+
+在 `reload-checkpoint-async` 示例的标准输入中写入 `drain-stale 3 50 1000`。三个参数依次是期望的已安装版本、宽限期毫秒数和清理等待毫秒数。版本必须是规范的无符号十进制数，两段时间均须在 0 到 2147483647 之间。控制命令串行执行，等待期间鉴权服务仍可接收请求。
+
+| 回复示例 | 部署程序如何处理 |
+|---|---|
+| `drain-complete 2 2 0 3` | 版本 3 下，开始时有 2 个旧检查，本次向 2 个发出信号，剩余 0 个。 |
+| `drain-pending 1 1 1 3` | 仍有 1 个检查未退出。继续保留资源，可用 `wait-stale` 确认当前所有旧检查的状态。 |
+| `base-mismatch 4` | 已安装版本为 4，本次没有发出信号。重新核对发布目标。 |
+| `stale-disabled 3` 或 `rejected 3` | 分别检查手动取消开关和命令参数。 |
+
+在 Envoy 1.40.2 上将并发上限设为 2，让第 1、2 版各有一个查询停在权限目录。安装第 3 版后，错误版本的清理命令未释放任何名额。5 轮中，正确命令均返回 `drain-complete 2 2 0 3`，10 次旧请求均返回 503，均未到达订单服务。两次目录查询仍未回复时，Bob 每轮都能使用新策略读取订单。[原生边界测试](transport/stale_drain_wbtest.mbt) · [五轮实测](verification/stale-drain-grace-rounds.json) · [完整联调](verification/stale-drain-grace-results.json)
 
 ### 防止迟到的更新恢复已撤销的权限
 

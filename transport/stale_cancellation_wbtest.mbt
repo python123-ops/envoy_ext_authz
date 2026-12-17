@@ -204,12 +204,24 @@ async fn check_protected_cancellation(manual~ : Bool) -> Unit {
       let premature = cleaned
       let stale = live.stale_checks().unwrap()
       let pending = stale.pending()
-      let signalled = stale.request_cancel()
+      let attempt = @async.with_timeout_opt(15, () => {
+        stale.drain(grace_ms=0, cleanup_ms=1000)
+      })
       let drained = stale.wait(timeout_ms=10)
       let duplicate = live.stale_checks().unwrap().request_cancel()
+      let retry = stale.drain(grace_ms=0, cleanup_ms=10)
       let held = budget.snapshot().in_flight
       release.release()
-      assert_eq(signalled, if manual { Some(1) } else { None })
+      assert_eq(
+        retry,
+        if manual {
+          Some({ initial: 1, signalled: 0, remaining: 1, })
+        } else {
+          None
+        },
+      )
+      // A cancelled cleanup waiter cannot undo a signal already delivered.
+      assert_eq(attempt, if manual { None } else { Some(None) })
       assert_eq(duplicate, if manual { Some(0) } else { None })
       assert_eq(held, 1)
       assert_eq(pending, 1)

@@ -137,6 +137,17 @@ async fn[T] apply_checkpoint_line(
 }
 
 ///|
+fn parse_stale_drain(fields : BytesView) -> (UInt64, Int32, Int32) raise {
+  let (revision, budgets) = parse_revision_prefix(fields)
+  guard budgets.find(b" ") is Some(split) &&
+    control_number(budgets[:split]) is Some(grace) &&
+    control_number(budgets[split + 1:]) is Some(cleanup) else {
+    fail("Expected grace and cleanup durations in milliseconds")
+  }
+  (revision, grace, cleanup)
+}
+
+///|
 async fn[T] checkpoint_reply(
   live : @transport.CheckpointServer[T],
   line : BytesView,
@@ -172,6 +183,21 @@ async fn[T] checkpoint_reply(
       } else {
         "stale-pending"
       }
+    }
+    [.. b"drain-stale ", .. fields] => {
+      let (expected, grace_ms, cleanup_ms) = parse_stale_drain(fields)
+      guard expected == live.current_revision() else { return "base-mismatch" }
+      guard live.stale_checks() is Some(checks) &&
+        checks.drain(grace_ms~, cleanup_ms~)
+        is Some({ initial, signalled, remaining, }) else {
+        return "stale-disabled"
+      }
+      let state = if remaining == 0 {
+        "drain-complete"
+      } else {
+        "drain-pending"
+      }
+      "\{state} \{initial} \{signalled} \{remaining}"
     }
     [.. b"cancel-stale ", .. field] => {
       let expected = parse_revision(@utf8.decode(field))

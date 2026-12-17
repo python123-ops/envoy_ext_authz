@@ -1303,6 +1303,7 @@ def is_reload_ack(line):
         b"revision-required", b"identity-required", b"read-only", b"overloaded", b"queue-timeout",
         b"updates-drained", b"updates-pending", b"draining", b"ready", b"waiting",
         b"stale-pending", b"stale-drained", b"stale-disabled", b"cancel-requested", b"no-cancel",
+        b"drain-complete", b"drain-pending",
         b"threshold-regression", b"readiness-disabled", b"target-conflict", b"readiness-mode")
 
 
@@ -1943,6 +1944,7 @@ def verify_checkpoint_readiness(args, tmp, upstream, envoy):
         probe("a restored checkpoint below the target stays out of rotation", 0, 2, 503)
         probe("a synchronous listener cannot acknowledge stale async cleanup", 0, 2, 503,
               update(b"wait-stale 0", b"stale-disabled 0"))
+        update(b"drain-stale 0 0 0", b"stale-disabled 0")
         response, _ = fetch_admin_text("/checkpoint-readiness", "POST")
         if response.status != 405 or response.headers.get("Allow") != "GET":
             raise AssertionError("checkpoint readiness endpoint must be read-only")
@@ -2044,7 +2046,7 @@ def verify_checkpoint_rollout(args, tmp, upstream, envoy):
         directory.mkdir()
         cases.extend(checkpoint_pool(args, directory, upstream, envoy, delayed=delayed))
     cases.extend(verify_pending_results(args, tmp, upstream, envoy))
-    for mode in ("automatic", "manual"):
+    for mode in ("automatic", "manual", "grace"):
         cases.extend(verify_pending_results(args, tmp, upstream, envoy, mode=mode))
     return cases
 
@@ -2053,10 +2055,10 @@ def verify_pending_results(args, tmp, upstream, envoy, *, mode="discard"):
     directory = tmp / f"{mode}-checkpoint"
     directory.mkdir(mode=0o700)
     subprocess.run([str(args.server), "checkpoint-init", str(directory)], check=True)
-    flags = {"discard": [], "automatic": ["--cancel-stale-checks"],
-             "manual": ["--manual-stale-cancellation"]}[mode]
-    if flags:
-        flags.extend(["--max-in-flight", "1"])
+    flags = []
+    if mode != "discard":
+        switch = "--cancel-stale-checks" if mode == "automatic" else "--manual-stale-cancellation"
+        flags = [switch, "--max-in-flight", "2" if mode == "grace" else "1"]
     command = [str(args.server), "reload-checkpoint-async", str(directory), *flags, "19006",
                "--strict-revisions", "--ready-at-revision", "1"]
     config = yaml.safe_load(CONFIG.read_text())
@@ -2072,11 +2074,13 @@ def verify_pending_results(args, tmp, upstream, envoy, *, mode="discard"):
         service = stack.enter_context(running(command, log, 19001, stdin=subprocess.PIPE))
         output = stack.enter_context(log.open("rb"))
         stack.enter_context(running(envoy + [str(path)], tmp / "async-checkpoint-envoy.log", 19000))
-        pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=2 if mode == "grace" else 1))
 
         def update(line, ack):
             return send_reload_update(service, output, line.encode("ascii") + b"\n", ack.encode("ascii"))
 
+        if mode == "grace":
+            return verify_grace_drain(upstream, backend, pool, update)
         if mode != "discard":
             return verify_stale_cancellation(upstream, backend, pool, update, manual=mode == "manual")
 
@@ -2151,6 +2155,7 @@ def verify_stale_drain(upstream, backend, pool, update):
                       **({"snapshot_ack": ack} if ack else {})})
 
     update("cancel-stale 7", "stale-disabled 7")
+    update("drain-stale 7 0 0", "stale-disabled 7")
     for invalid in ("wait-stale", "wait-stale -1", "wait-stale 00", "wait-stale 2147483648", "wait-stale 1 2"):
         update(invalid, "rejected 7")
     before = upstream.requests
@@ -2188,6 +2193,82 @@ def verify_stale_drain(upstream, backend, pool, update):
     observe("the drained result never forwards Alice", 0, case={"http": response.status, "upstream_requests": 0})
     denied = verify_request(upstream, "new checks still enforce the committed revocation after cleanup", 403)
     observe(denied["case"], 0, case=denied, command=("wait-stale 0", "stale-drained 9"))
+    return cases
+
+
+def verify_grace_drain(upstream, backend, pool, update):
+    cases = []
+    bob = {"path": "/tenants/other/orders/1", "headers": {"Authorization": "Bearer bob-demo"}}
+    update("1 acme=alice", "applied 1")
+    update("drain-stale 1 2147483647 0", "drain-complete 0 0 0 1")
+
+    def held_lookup(label):
+        request = pool.submit(verify_request, upstream, label, 503)
+        if not backend.alice_waiting.acquire(timeout=2):
+            raise AssertionError("directory did not suspend the old policy")
+        return request
+
+    def record(case, **fields):
+        cases.append({**case, "grace_drain": True, "max_in_flight": 2, **fields})
+
+    def verify_counts(cancelled, remaining):
+        response, body = fetch_admin_text("/metrics")
+        lines = body.decode("ascii").splitlines()
+        for name, count in (("cancelled_stale_checks_total", cancelled),
+                            ("discarded_results_total", 0), ("stale_checks_pending", remaining)):
+            metric = f"envoy_ext_authz_{name}"
+            if response.status != 200 or [s for s in lines if s.startswith(metric)] != [f"{metric} {count}"]:
+                raise AssertionError(f"unexpected {metric} during grace drain")
+
+    backend.release_alice.clear()
+    try:
+        first = held_lookup("grace drain blocks the grant from revision one")
+        update("2 acme=alice,other=bob", "applied 2")
+        second = held_lookup("grace drain blocks the grant from revision two")
+        update("3 other=bob", "applied 3")
+        wrong = update("drain-stale 2 0 0", "base-mismatch 3")
+        for bad in ("drain-stale", "drain-stale 3 1", "drain-stale 3 -1 0",
+                    "drain-stale 3 1 2147483648", "drain-stale 3 0 0 0"):
+            update(bad, "rejected 3")
+        verify_counts(0, 2)
+        record(verify_request(upstream, "invalid drain commands leave both slots occupied", 503, **bob),
+               snapshot_ack=wrong)
+        ack = update("drain-stale 3 15 1000", "drain-complete 2 2 0 3")
+        record(first.result(timeout=3), snapshot_ack=ack, directory_held=True)
+        record(second.result(timeout=3), snapshot_ack=ack, directory_held=True)
+        verify_counts(2, 0)
+        empty = update("drain-stale 3 0 0", "drain-complete 0 0 0 3")
+        record(verify_request(upstream, "Bob uses the new policy before either old lookup resumes", 200,
+                              user="bob", upstream_authorization=False, **bob),
+               snapshot_ack=empty, directory_held=True)
+        if backend.alice_resumed.acquire(blocking=False):
+            raise AssertionError("the directory replied before capacity was recovered")
+    finally:
+        backend.release_alice.set()
+    for _ in range(2):
+        if not backend.alice_resumed.acquire(timeout=2):
+            raise AssertionError("old directory lookup never resumed")
+    record(verify_request(upstream, "the drained revisions cannot restore Alice's access", 403))
+
+    update("4 acme=alice,other=bob", "applied 4")
+    backend.release_alice.clear()
+    try:
+        pending = held_lookup("zero cleanup budget reports a pending withdrawal")
+        update("ready-at 5", "waiting 4")
+        ack = update("drain-stale 4 0 0", "drain-pending 1 1 1 4")
+        done = update("wait-stale 1000", "stale-drained 4")
+        record(pending.result(timeout=3), snapshot_ack=ack, cleanup_ack=done, directory_held=True)
+        verify_counts(3, 0)
+        record(verify_request(upstream, "cleanup alone cannot reopen a withdrawn listener", 503, **bob))
+        update("5 other=bob", "applied 5")
+        record(verify_request(upstream, "Bob returns after the required policy is installed", 200,
+                              user="bob", upstream_authorization=False, **bob), directory_held=True)
+        if backend.alice_resumed.acquire(blocking=False):
+            raise AssertionError("the withdrawn directory lookup already resumed")
+    finally:
+        backend.release_alice.set()
+    if backend.lookups != ["/allow/alice", "/allow/alice", "/allow/bob", "/allow/alice", "/allow/bob"] or backend.received_credentials:
+        raise AssertionError("unexpected directory traffic during grace drain")
     return cases
 
 
@@ -2255,6 +2336,8 @@ def verify_stale_cancellation(upstream, backend, pool, update, *, manual):
 
     update("1 acme=alice,other=bob", "applied 1")
     update("cancel-stale 1", "no-cancel 1" if manual else "stale-disabled 1")
+    if not manual:
+        update("drain-stale 1 0 0", "stale-disabled 1")
     suspend("installed revocation cancels Alice", 1, ("2 other=bob", "applied 2"))
     record(verify_request(upstream, "revoked Alice cannot reuse the released slot to read orders", 403), 1)
     update("3 acme=alice,other=bob", "applied 3")

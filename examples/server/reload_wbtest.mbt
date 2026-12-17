@@ -140,6 +140,30 @@ test "exact readiness and startup identities can target different policy revisio
 }
 
 ///|
+test "stale drain accepts only a canonical revision and two bounded millisecond fields" {
+  let (revision, grace, cleanup) = parse_stale_drain(
+    b"18446744073709551615 0 2147483647",
+  )
+  assert_eq(revision, 18446744073709551615UL)
+  assert_eq(grace, 0)
+  assert_eq(cleanup, 2147483647)
+  for
+    bad in [
+      b"", b"0", b"1 0", b"1  0", b"1 1 ", b"01 0 0", b"1 0 00", b"1 -1 0", b"1 1 -1",
+      b"1 1 1 0", b"1 2147483648 0", b"1 0 2147483648", b"18446744073709551616 1 1",
+      b"1 1 \xff", b"1 0 0\x00", b"1 +1 0",
+    ] {
+    let invalid = try {
+      ignore(parse_stale_drain(bad[:]))
+      false
+    } catch {
+      _ => true
+    }
+    assert_true(invalid)
+  }
+}
+
+///|
 test "async checkpoint options preserve defaults and reject ambiguous capacity" {
   let (_, cancel, limit) = async_checkpoint_options([])
   assert_true(cancel is DiscardOnly)

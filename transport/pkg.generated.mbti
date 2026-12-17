@@ -273,9 +273,17 @@ pub fn[T] ReloadableServer::stale_checks(Self[T]) -> StaleChecks?
 pub struct StaleChecks {
   // private fields
 }
+pub async fn StaleChecks::drain(Self, grace_ms~ : Int32, cleanup_ms~ : Int32) -> StaleDrain?
 pub fn StaleChecks::pending(Self) -> Int32
 pub fn StaleChecks::request_cancel(Self) -> Int32?
 pub async fn StaleChecks::wait(Self, timeout_ms~ : Int32) -> Bool
+
+#derive(Eq, @debug.Debug)
+pub struct StaleDrain {
+  initial : Int32
+  signalled : Int32
+  remaining : Int32
+}
 
 pub struct VersionedServer[T] {
   server : @net.GrpcServer

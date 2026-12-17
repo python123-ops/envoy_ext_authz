@@ -114,6 +114,40 @@ pub async fn StaleChecks::wait(self : StaleChecks, timeout_ms~ : Int32) -> Bool 
 }
 
 ///|
+/// Counts for one call to drain. Only remaining == 0 confirms local cleanup.
+/// signalled excludes batches already signalled by other callers.
+#derive(Eq, Debug)
+pub struct StaleDrain {
+  initial : Int32
+  signalled : Int32
+  remaining : Int32
+}
+
+///|
+/// Give this fixed snapshot a grace period, signal any survivors once, then
+/// wait up to cleanup_ms for local cleanup. Nonpositive durations poll.
+/// Returns None immediately unless manual_stale_cancellation is enabled.
+/// Cancelling a waiter during grace issues no signal. Once sent, cancellation
+/// requests survive the waiter. Retain the snapshot to wait again.
+pub async fn StaleChecks::drain(
+  self : StaleChecks,
+  grace_ms~ : Int32,
+  cleanup_ms~ : Int32,
+) -> StaleDrain? {
+  guard self.manual else { return None }
+  let initial = self.pending()
+  if initial == 0 || self.wait(timeout_ms=grace_ms) {
+    return Some({ initial, signalled: 0, remaining: 0, })
+  }
+  if @async.is_being_cancelled() {
+    @async.pause()
+  }
+  guard self.request_cancel() is Some(signalled) else { return None }
+  ignore(self.wait(timeout_ms=cleanup_ms))
+  Some({ initial, signalled, remaining: self.pending(), })
+}
+
+///|
 /// Capture checks invalidated by service replacement or readiness withdrawal.
 /// Returns None unless result guarding or either cancellation mode is enabled.
 /// Waiting covers local policy cleanup, not response delivery or remote work.
