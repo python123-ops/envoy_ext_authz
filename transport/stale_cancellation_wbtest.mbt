@@ -211,7 +211,17 @@ async fn check_protected_cancellation(manual~ : Bool) -> Unit {
       let duplicate = live.stale_checks().unwrap().request_cancel()
       let retry = stale.drain(grace_ms=0, cleanup_ms=10)
       let held = budget.snapshot().in_flight
+      let progress = stale.progress()
       release.release()
+      assert_eq(progress, {
+        captured: 1,
+        pending: 1,
+        cancel_requested: if manual {
+          Some(1)
+        } else {
+          None
+        },
+      })
       assert_eq(
         retry,
         if manual {
@@ -228,6 +238,15 @@ async fn check_protected_cancellation(manual~ : Bool) -> Unit {
       assert_false(drained)
       assert_true(stale.wait(timeout_ms=1000))
       assert_eq(stale.pending(), 0)
+      assert_eq(stale.progress(), {
+        captured: 1,
+        pending: 0,
+        cancel_requested: if manual {
+          Some(0)
+        } else {
+          None
+        },
+      })
       assert_eq(busy.grpc_status, 8)
       assert_eq(occupied, 1)
       assert_false(premature)

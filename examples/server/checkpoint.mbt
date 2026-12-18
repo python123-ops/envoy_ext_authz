@@ -148,20 +148,28 @@ fn parse_stale_drain(fields : BytesView) -> (UInt64, Int32, Int32) raise {
 }
 
 ///|
+priv struct TrackedDrain {
+  revision : UInt64
+  checks : @transport.StaleChecks
+  task : @async.Task[@transport.StaleDrain]
+}
+
+///|
 priv struct DrainControl {
   group : @async.TaskGroup[Unit]
   mut id : UInt64
-  mut task : @async.Task[@transport.StaleDrain]?
+  mut tracked : TrackedDrain?
 }
 
 ///|
 fn DrainControl::start(
   self : DrainControl,
   checks : @transport.StaleChecks,
+  revision~ : UInt64,
   grace_ms : Int32,
   cleanup_ms : Int32,
 ) -> String raise {
-  if self.task is Some(task) && task.try_wait() is None {
+  if self.tracked is Some({ task, .. }) && task.try_wait() is None {
     return "drain-busy \{self.id}"
   }
   guard self.id < 18446744073709551615UL else { return "rejected" }
@@ -169,8 +177,27 @@ fn DrainControl::start(
     return "stale-disabled"
   }
   self.id += 1UL
-  self.task = Some(task)
+  self.tracked = Some({ revision, checks, task, })
   "drain-started \{self.id}"
+}
+
+///|
+fn DrainControl::progress(self : DrainControl, id : UInt64) -> String {
+  guard id == self.id && self.tracked is Some({ revision, checks, .. }) else {
+    return "drain-unknown"
+  }
+  let { captured, pending, cancel_requested, } = checks.progress()
+  guard cancel_requested is Some(requested) else { return "stale-disabled" }
+  "drain-progress \{id} \{revision} \{captured} \{pending} \{requested}"
+}
+
+///|
+fn DrainControl::signal(self : DrainControl, id : UInt64) -> String {
+  guard id == self.id && self.tracked is Some({ checks, .. }) else {
+    return "drain-unknown"
+  }
+  guard checks.request_cancel() is Some(count) else { return "stale-disabled" }
+  "drain-signalled \{id} \{count}"
 }
 
 ///|
@@ -179,13 +206,15 @@ fn DrainControl::query(
   id : UInt64,
   stop~ : Bool,
 ) -> String raise {
-  guard id == self.id && self.task is Some(task) else { return "drain-unknown" }
+  guard id == self.id && self.tracked is Some({ task, .. }) else {
+    return "drain-unknown"
+  }
   if task.try_wait() is Some({ initial, signalled, remaining, }) {
     return "drain-finished \{id} \{initial} \{signalled} \{remaining}"
   }
   if stop {
     task.cancel()
-    self.task = None
+    self.tracked = None
     "drain-stopped \{id}"
   } else {
     "drain-running \{id}"
@@ -234,7 +263,15 @@ async fn[T] checkpoint_reply(
       let (expected, grace, cleanup) = parse_stale_drain(fields)
       guard expected == live.current_revision() else { return "base-mismatch" }
       guard live.stale_checks() is Some(checks) else { return "stale-disabled" }
-      control.start(checks, grace, cleanup)
+      control.start(checks, revision=expected, grace, cleanup)
+    }
+    [.. b"progress-drain ", .. field] =>
+      control.progress(parse_revision(@utf8.decode(field)))
+    [.. b"signal-drain ", .. fields] => {
+      let (id, rest) = parse_revision_prefix(fields)
+      let expected = parse_revision(@utf8.decode(rest))
+      guard expected == live.current_revision() else { return "base-mismatch" }
+      control.signal(id)
     }
     [.. b"poll-drain ", .. field] =>
       control.query(parse_revision(@utf8.decode(field)), stop=false)
@@ -372,7 +409,7 @@ async fn[T] run_checkpoint_orders(
       () => live.server.serve(host="127.0.0.1", port=grpc_port),
       () => {
         @async.with_task_group(group => {
-          let control : DrainControl = { group, id: 0UL, task: None, }
+          let control : DrainControl = { group, id: 0UL, tracked: None, }
           read_snapshot_lines(@stdio.stdin, line => {
             let result = checkpoint_reply(
               live,

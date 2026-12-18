@@ -151,13 +151,26 @@ async test "background IDs cannot wrap or replace the last completed report" {
     let control : DrainControl = {
       group,
       id: 18446744073709551614UL,
-      task: None,
+      tracked: None,
     }
-    assert_eq(control.start(checks, 0, 0), "drain-started 18446744073709551615")
-    let report = control.task.unwrap().wait()
+    assert_eq(
+      control.start(checks, revision=42UL, 0, 0),
+      "drain-started 18446744073709551615",
+    )
+    let report = control.tracked.unwrap().task.wait()
     assert_eq(report.initial, 0)
-    assert_eq(control.start(checks, 0, 0), "rejected")
+    assert_eq(control.start(checks, revision=42UL, 0, 0), "rejected")
     assert_eq(control.query(0UL, stop=true), "drain-unknown")
+    assert_eq(control.progress(0UL), "drain-unknown")
+    assert_eq(control.signal(0UL), "drain-unknown")
+    assert_eq(
+      control.progress(control.id),
+      "drain-progress 18446744073709551615 42 0 0 0",
+    )
+    assert_eq(
+      control.signal(control.id),
+      "drain-signalled 18446744073709551615 0",
+    )
     assert_eq(
       control.query(control.id, stop=false),
       "drain-finished 18446744073709551615 0 0 0",

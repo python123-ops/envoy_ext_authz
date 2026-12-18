@@ -1304,7 +1304,7 @@ def is_reload_ack(line):
         b"updates-drained", b"updates-pending", b"draining", b"ready", b"waiting",
         b"stale-pending", b"stale-drained", b"stale-disabled", b"cancel-requested", b"no-cancel",
         b"drain-complete", b"drain-pending", b"drain-started", b"drain-running", b"drain-finished",
-        b"drain-busy", b"drain-stopped", b"drain-unknown",
+        b"drain-busy", b"drain-stopped", b"drain-unknown", b"drain-progress", b"drain-signalled",
         b"threshold-regression", b"readiness-disabled", b"target-conflict", b"readiness-mode")
 
 
@@ -2054,7 +2054,7 @@ def verify_checkpoint_rollout(args, tmp, upstream, envoy):
         directory.mkdir()
         cases.extend(checkpoint_pool(args, directory, upstream, envoy, delayed=delayed))
     cases.extend(verify_pending_results(args, tmp, upstream, envoy))
-    for mode in ("automatic", "manual", "grace", "background"):
+    for mode in ("automatic", "manual", "grace", "background", "scoped"):
         cases.extend(verify_pending_results(args, tmp, upstream, envoy, mode=mode))
     return cases
 
@@ -2063,7 +2063,7 @@ def verify_pending_results(args, tmp, upstream, envoy, *, mode="discard"):
     directory = tmp / f"{mode}-checkpoint"
     directory.mkdir(mode=0o700)
     subprocess.run([str(args.server), "checkpoint-init", str(directory)], check=True)
-    slots = 2 if mode in ("grace", "background") else 1
+    slots = 2 if mode in ("grace", "background", "scoped") else 1
     flags = []
     if mode != "discard":
         switch = "--cancel-stale-checks" if mode == "automatic" else "--manual-stale-cancellation"
@@ -2089,8 +2089,8 @@ def verify_pending_results(args, tmp, upstream, envoy, *, mode="discard"):
             return send_reload_update(service, output, line.encode("ascii") + b"\n", ack.encode("ascii"),
                                       interim=interim.encode("ascii") if interim else None)
 
-        if mode == "background":
-            return verify_background_drain(upstream, backend, pool, update)
+        if mode in ("background", "scoped"):
+            return verify_background_drain(upstream, backend, pool, update, scoped=mode == "scoped")
         if mode == "grace":
             return verify_grace_drain(upstream, backend, pool, update)
         if mode != "discard":
@@ -2212,20 +2212,25 @@ def verify_stale_drain(upstream, backend, pool, update):
 def verify_drain_counts(cancelled, remaining):
     response, body = fetch_admin_text("/metrics")
     lines = body.decode("ascii").splitlines()
-    for name, count in (("cancelled_stale_checks_total", cancelled),
+    gauge = "envoy_ext_authz_stale_checks_cancel_requested"
+    if lines.count(f"# TYPE {gauge} gauge") != 1:
+        raise AssertionError("missing manual cancellation gauge")
+    for name, count in (("cancelled_stale_checks_total", cancelled), ("stale_checks_cancel_requested", 0),
                         ("discarded_results_total", 0), ("stale_checks_pending", remaining)):
         metric = f"envoy_ext_authz_{name}"
         if response.status != 200 or [s for s in lines if s.startswith(metric)] != [f"{metric} {count}"]:
             raise AssertionError(f"unexpected {metric} during grace drain")
 
 
-def verify_background_drain(upstream, backend, pool, update):
+def verify_background_drain(upstream, backend, pool, update, *, scoped):
     cases = []
     before = upstream.requests
     bob = {"path": "/tenants/other/orders/1", "headers": {"Authorization": "Bearer bob-demo"}}
 
+    kind = "scoped_drain" if scoped else "background_drain"
+
     def record(case, **fields):
-        cases.append({**case, "background_drain": True, **fields})
+        cases.append({**case, kind: True, **fields})
 
     def hold():
         request = pool.submit(call_gateway)
@@ -2239,11 +2244,47 @@ def verify_background_drain(upstream, backend, pool, update):
             raise AssertionError("expected an unavailable policy before its directory lookup resumed")
         record({"case": name, "http": response.status, "upstream_requests": 0}, directory_held=True, **fields)
 
-    update("1 acme=alice", "applied 1")
-    backend.release_alice.clear()
-    try:
-        old = hold()
-        update("2 acme=alice,other=bob", "applied 2")
+    def scoped_cleanup(old):
+        started = update("start-drain 2 10000 500", "drain-started 1 2")
+        later = hold()
+        update("ready-at 3", "waiting 2")
+        one = update("progress-drain 1", "drain-progress 1 2 1 1 0 2")
+        verify_drain_counts(0, 2)
+        record(verify_request(upstream, "same-revision withdrawal leaves the captured count unchanged",
+                              503, **bob), controls=[started, one], listener_pending=2)
+        update("3 other=bob", "applied 3")
+        wrong = update("signal-drain 1 2", "base-mismatch 3")
+        unknown = update("signal-drain 2 3", "drain-unknown 3")
+        for bad in ("progress-drain 01", "progress-drain 1 2", "signal-drain 1", "signal-drain 01 3",
+                    "signal-drain 1 03", "signal-drain 1 3 0", "signal-drain 18446744073709551616 3"):
+            update(bad, "rejected 3")
+        active = update("progress-drain 1", "drain-progress 1 2 1 1 0 3")
+        verify_drain_counts(0, 2)
+        record(verify_request(upstream, "an obsolete revision or task ID cannot release either slot",
+                              503, **bob), controls=[wrong, unknown, active], listener_pending=2)
+        signal = update("signal-drain 1 3", "drain-signalled 1 1 3")
+        duplicate = update("signal-drain 1 3", "drain-signalled 1 0 3")
+        blocked(old, "early signalling applies only to the retained snapshot", controls=[signal, duplicate])
+        report = update("poll-drain 1", "drain-finished 1 1 0 0 3", interim="drain-running 1 3")
+        clear = update("progress-drain 1", "drain-progress 1 2 1 0 0 3")
+        verify_drain_counts(1, 1)
+        if later.done() or upstream.requests != before:
+            raise AssertionError("a targeted signal affected a later withdrawal or allowed a stale result")
+        record(verify_request(upstream, "Bob uses one slot while the second snapshot is pending", 200,
+                              user="bob", upstream_authorization=False, **bob),
+               controls=[report, clear], listener_pending=1, directory_held=True)
+        update("start-drain 3 0 0", "drain-started 2 3")
+        update("signal-drain 1 3", "drain-unknown 3")
+        update("progress-drain 1", "drain-unknown 3")
+        blocked(later, "the later withdrawal has a separate cleanup report")
+        historical = update("poll-drain 2", "drain-finished 2 1 1 1 3", interim="drain-running 2 3")
+        current = update("progress-drain 2", "drain-progress 2 3 1 0 0 3")
+        update("poll-drain 2", historical)
+        verify_drain_counts(2, 0)
+        record(verify_request(upstream, "live cleanup reaches zero without rewriting the original report", 403),
+               controls=[historical, current], listener_pending=0)
+
+    def background_cleanup(old):
         update("poll-drain 0", "drain-unknown 2")
         update("start-drain 1 0 0", "base-mismatch 2")
         for bad in ("start-drain 2 0", "start-drain 2 0 0 0", "start-drain 2 -1 1",
@@ -2257,6 +2298,8 @@ def verify_background_drain(upstream, backend, pool, update):
                controls=[started, busy, withdrawn, running_ack])
         stopped = update("stop-drain 1", "drain-stopped 1 2")
         update("poll-drain 1", "drain-unknown 2")
+        update("progress-drain 1", "drain-unknown 2")
+        update("signal-drain 1 2", "drain-unknown 2")
         update("wait-stale 0", "stale-pending 2")
         if old.done():
             raise AssertionError("stopping the grace waiter cancelled the policy")
@@ -2287,6 +2330,16 @@ def verify_background_drain(upstream, backend, pool, update):
         verify_drain_counts(2, 0)
         record(verify_request(upstream, "completing both drains preserves the latest revocation", 403),
                controls=[done, cleanup])
+
+    update("1 acme=alice", "applied 1")
+    backend.release_alice.clear()
+    try:
+        old = hold()
+        update("2 acme=alice,other=bob", "applied 2")
+        if scoped:
+            scoped_cleanup(old)
+        else:
+            background_cleanup(old)
         if upstream.requests != before + 1 or backend.received_credentials or backend.lookups != [
                 "/allow/alice", "/allow/alice", "/allow/bob"]:
             raise AssertionError("unexpected upstream or directory traffic during background cleanup")
@@ -2374,6 +2427,9 @@ def verify_stale_cancellation(upstream, backend, pool, update, *, manual):
             if (response.status != 200 or lines.count(f"# TYPE {metric} counter") != 1
                     or [s for s in lines if s.startswith(metric)] != [f"{metric} {value}"]):
                 raise AssertionError(f"unexpected {metric} after {case['case']}")
+        gauge = "envoy_ext_authz_stale_checks_cancel_requested"
+        if (f"# TYPE {gauge} gauge" in lines) != manual:
+            raise AssertionError("manual cancellation gauge disagrees with the configured mode")
         if manual:
             case = {**case, "case": "manual cancellation: " + case["case"], "manual_cancellation": True}
         cases.append({**case, "cancelled_stale_checks": cancelled, "max_in_flight": 1, **fields})

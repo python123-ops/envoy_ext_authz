@@ -53,7 +53,11 @@ async test "background drain isolates a later withdrawal and has a repeatable re
 async test "leaving the owner group or cancelling its drain keeps grace work alive" {
   let batch = CheckBatch::new((1UL, 0UL), manual=true)
   batch.pending = 1
-  let checks : StaleChecks = { batches: [batch], manual: true, }
+  let checks : StaleChecks = {
+    batches: [batch],
+    manual: true,
+    captured: batch.pending,
+  }
   for stop in [false, true] {
     let exited = @async.with_timeout_opt(500, () => {
       @async.with_task_group(owner => {
@@ -78,7 +82,11 @@ async test "leaving the owner group or cancelling its drain keeps grace work ali
 ///|
 async test "background drain counts at submission and overlapping tasks signal once" {
   let batch = CheckBatch::new((1UL, 0UL), manual=true)
-  let checks : StaleChecks = { batches: [batch], manual: true, }
+  let checks : StaleChecks = {
+    batches: [batch],
+    manual: true,
+    captured: batch.pending,
+  }
   @async.with_task_group(group => {
     let empty = checks
       .start_drain(group, grace_ms=5000, cleanup_ms=1000)
@@ -86,7 +94,11 @@ async test "background drain counts at submission and overlapping tasks signal o
     assert_eq(empty.wait(), { initial: 0, signalled: 0, remaining: 0, })
     let held = CheckBatch::new((2UL, 0UL), manual=true)
     held.pending = 2
-    let active : StaleChecks = { batches: [held], manual: true, }
+    let active : StaleChecks = {
+      batches: [held],
+      manual: true,
+      captured: held.pending,
+    }
     let first = active.start_drain(group, grace_ms=20, cleanup_ms=0).unwrap()
     let second = active.start_drain(group, grace_ms=20, cleanup_ms=0).unwrap()
     held.pending -= 1

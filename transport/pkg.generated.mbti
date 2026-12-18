@@ -276,6 +276,7 @@ pub struct StaleChecks {
 }
 pub async fn StaleChecks::drain(Self, grace_ms~ : Int32, cleanup_ms~ : Int32) -> StaleDrain?
 pub fn StaleChecks::pending(Self) -> Int32
+pub fn StaleChecks::progress(Self) -> StaleProgress
 pub fn StaleChecks::request_cancel(Self) -> Int32?
 pub fn[G] StaleChecks::start_drain(Self, @async.TaskGroup[G], grace_ms~ : Int32, cleanup_ms~ : Int32) -> @async.Task[StaleDrain]?
 pub async fn StaleChecks::wait(Self, timeout_ms~ : Int32) -> Bool
@@ -285,6 +286,13 @@ pub struct StaleDrain {
   initial : Int32
   signalled : Int32
   remaining : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub struct StaleProgress {
+  captured : Int32
+  pending : Int32
+  cancel_requested : Int32?
 }
 
 pub struct VersionedServer[T] {

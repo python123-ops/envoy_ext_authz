@@ -60,6 +60,41 @@ fn AsyncResultGuard::release_batch(
 pub struct StaleChecks {
   priv batches : Array[CheckBatch]
   priv manual : Bool
+  priv captured : Int32
+}
+
+///|
+/// Live counts for one fixed snapshot. cancel_requested counts pending
+/// evaluations that have received a manual signal, regardless of sender.
+/// It is None when the listener does not support manual cancellation.
+#derive(Eq, Debug)
+pub struct StaleProgress {
+  captured : Int32
+  pending : Int32
+  cancel_requested : Int32?
+}
+
+///|
+/// Observe local cleanup without waiting or requesting cancellation.
+/// Later withdrawals and replacements cannot increase these counts.
+pub fn StaleChecks::progress(self : StaleChecks) -> StaleProgress {
+  let mut pending = 0
+  let mut requested = 0
+  for batch in self.batches {
+    pending += batch.pending
+    if batch.cancel_requested {
+      requested += batch.pending
+    }
+  }
+  {
+    captured: self.captured,
+    pending,
+    cancel_requested: if self.manual {
+      Some(requested)
+    } else {
+      None
+    },
+  }
 }
 
 ///|
@@ -192,10 +227,12 @@ pub fn[T] ReloadableServer::stale_checks(
   guard self.result_guard is Some(g) else { return None }
   ignore(g.current_batch())
   let batches = []
+  let mut captured = 0
   for _, batch in g.previous {
+    captured += batch.pending
     batches.push(batch)
   }
-  Some({ batches, manual: g.manual, })
+  Some({ batches, manual: g.manual, captured, })
 }
 
 ///|

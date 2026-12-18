@@ -109,12 +109,21 @@ async fn run_versioned_listener(
             )
           }
           if stale is Some(capture) && capture() is Some(checks) {
+            let progress = checks.progress()
             updates += (
               $|# HELP envoy_ext_authz_stale_checks_pending Obsolete local policy evaluations still awaiting cleanup.
               $|# TYPE envoy_ext_authz_stale_checks_pending gauge
-              $|envoy_ext_authz_stale_checks_pending \{checks.pending()}
+              $|envoy_ext_authz_stale_checks_pending \{progress.pending}
               $|
             )
+            if progress.cancel_requested is Some(n) {
+              updates += (
+                $|# HELP envoy_ext_authz_stale_checks_cancel_requested Pending local checks with a manual cancellation request.
+                $|# TYPE envoy_ext_authz_stale_checks_cancel_requested gauge
+                $|envoy_ext_authz_stale_checks_cancel_requested \{n}
+                $|
+              )
+            }
           }
           if readiness is Some(read) && read() is Some(gate) {
             updates + gate.prometheus_text()
