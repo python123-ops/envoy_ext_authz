@@ -148,8 +148,54 @@ fn parse_stale_drain(fields : BytesView) -> (UInt64, Int32, Int32) raise {
 }
 
 ///|
+priv struct DrainControl {
+  group : @async.TaskGroup[Unit]
+  mut id : UInt64
+  mut task : @async.Task[@transport.StaleDrain]?
+}
+
+///|
+fn DrainControl::start(
+  self : DrainControl,
+  checks : @transport.StaleChecks,
+  grace_ms : Int32,
+  cleanup_ms : Int32,
+) -> String raise {
+  if self.task is Some(task) && task.try_wait() is None {
+    return "drain-busy \{self.id}"
+  }
+  guard self.id < 18446744073709551615UL else { return "rejected" }
+  guard checks.start_drain(self.group, grace_ms~, cleanup_ms~) is Some(task) else {
+    return "stale-disabled"
+  }
+  self.id += 1UL
+  self.task = Some(task)
+  "drain-started \{self.id}"
+}
+
+///|
+fn DrainControl::query(
+  self : DrainControl,
+  id : UInt64,
+  stop~ : Bool,
+) -> String raise {
+  guard id == self.id && self.task is Some(task) else { return "drain-unknown" }
+  if task.try_wait() is Some({ initial, signalled, remaining, }) {
+    return "drain-finished \{id} \{initial} \{signalled} \{remaining}"
+  }
+  if stop {
+    task.cancel()
+    self.task = None
+    "drain-stopped \{id}"
+  } else {
+    "drain-running \{id}"
+  }
+}
+
+///|
 async fn[T] checkpoint_reply(
   live : @transport.CheckpointServer[T],
+  control : DrainControl,
   line : BytesView,
   reject_conflicts~ : Bool,
 ) -> String {
@@ -184,6 +230,16 @@ async fn[T] checkpoint_reply(
         "stale-pending"
       }
     }
+    [.. b"start-drain ", .. fields] => {
+      let (expected, grace, cleanup) = parse_stale_drain(fields)
+      guard expected == live.current_revision() else { return "base-mismatch" }
+      guard live.stale_checks() is Some(checks) else { return "stale-disabled" }
+      control.start(checks, grace, cleanup)
+    }
+    [.. b"poll-drain ", .. field] =>
+      control.query(parse_revision(@utf8.decode(field)), stop=false)
+    [.. b"stop-drain ", .. field] =>
+      control.query(parse_revision(@utf8.decode(field)), stop=true)
     [.. b"drain-stale ", .. fields] => {
       let (expected, grace_ms, cleanup_ms) = parse_stale_drain(fields)
       guard expected == live.current_revision() else { return "base-mismatch" }
@@ -315,26 +371,34 @@ async fn[T] run_checkpoint_orders(
     [
       () => live.server.serve(host="127.0.0.1", port=grpc_port),
       () => {
-        read_snapshot_lines(@stdio.stdin, line => {
-          let result = checkpoint_reply(live, line, reject_conflicts~) catch {
-            @transport.ReadyRevisionRegression(_) => "threshold-regression"
-            @transport.ReadyIdentityConflict(_) => "target-conflict"
-            @transport.ConflictingReadinessModes => "readiness-mode"
-            @transport.RevisionReadinessDisabled => "readiness-disabled"
-            @transport.UpdatesDraining => "draining"
-            @transport.UpdateLimitReached(_) => "overloaded"
-            @transport.UpdateQueueTimeout(_) => "queue-timeout"
-            @transport.MissingBaseRevision => "revision-required"
-            @transport.MissingBaseIdentity => "identity-required"
-            @transport.ReadOnlyCheckpoint => "read-only"
-            @transport.BaseIdentityMismatch(_) => "identity-mismatch"
-            @transport.BaseRevisionMismatch(_, _) => "base-mismatch"
-            @transport.ConflictingRevision(_) => "conflict"
-            _ => "rejected"
-          }
-          @stdio.stdout.write(
-            result + " " + live.current_revision().to_string() + "\n",
-          )
+        @async.with_task_group(group => {
+          let control : DrainControl = { group, id: 0UL, task: None, }
+          read_snapshot_lines(@stdio.stdin, line => {
+            let result = checkpoint_reply(
+              live,
+              control,
+              line,
+              reject_conflicts~,
+            ) catch {
+              @transport.ReadyRevisionRegression(_) => "threshold-regression"
+              @transport.ReadyIdentityConflict(_) => "target-conflict"
+              @transport.ConflictingReadinessModes => "readiness-mode"
+              @transport.RevisionReadinessDisabled => "readiness-disabled"
+              @transport.UpdatesDraining => "draining"
+              @transport.UpdateLimitReached(_) => "overloaded"
+              @transport.UpdateQueueTimeout(_) => "queue-timeout"
+              @transport.MissingBaseRevision => "revision-required"
+              @transport.MissingBaseIdentity => "identity-required"
+              @transport.ReadOnlyCheckpoint => "read-only"
+              @transport.BaseIdentityMismatch(_) => "identity-mismatch"
+              @transport.BaseRevisionMismatch(_, _) => "base-mismatch"
+              @transport.ConflictingRevision(_) => "conflict"
+              _ => "rejected"
+            }
+            @stdio.stdout.write(
+              result + " " + live.current_revision().to_string() + "\n",
+            )
+          })
         })
       },
     ],

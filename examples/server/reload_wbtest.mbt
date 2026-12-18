@@ -140,6 +140,32 @@ test "exact readiness and startup identities can target different policy revisio
 }
 
 ///|
+async test "background IDs cannot wrap or replace the last completed report" {
+  let policy = @authz.AsyncService::new(_ => Allow([]), allowed_headers=[], identity_headers=[])
+  let live = @transport.new_reloadable_async_server(
+    policy,
+    manual_stale_cancellation=true,
+  )
+  let checks = live.stale_checks().unwrap()
+  @async.with_task_group(group => {
+    let control : DrainControl = {
+      group,
+      id: 18446744073709551614UL,
+      task: None,
+    }
+    assert_eq(control.start(checks, 0, 0), "drain-started 18446744073709551615")
+    let report = control.task.unwrap().wait()
+    assert_eq(report.initial, 0)
+    assert_eq(control.start(checks, 0, 0), "rejected")
+    assert_eq(control.query(0UL, stop=true), "drain-unknown")
+    assert_eq(
+      control.query(control.id, stop=false),
+      "drain-finished 18446744073709551615 0 0 0",
+    )
+  })
+}
+
+///|
 test "stale drain accepts only a canonical revision and two bounded millisecond fields" {
   let (revision, grace, cleanup) = parse_stale_drain(
     b"18446744073709551615 0 2147483647",

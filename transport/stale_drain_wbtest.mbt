@@ -113,5 +113,8 @@ async test "drain requires manual mode even when the selected snapshot is empty"
     )
     let checks = server.stale_checks().unwrap()
     assert_eq(checks.drain(grace_ms=1000, cleanup_ms=1000), None)
+    @async.with_task_group(group => {
+      assert_true(checks.start_drain(group, grace_ms=0, cleanup_ms=0) is None)
+    })
   }
 }

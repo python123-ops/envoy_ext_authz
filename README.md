@@ -17,7 +17,7 @@ python3 verification/run.py --demo --output _build/tenant-demo.json
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.60` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.60 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.60` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.61` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.61 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.61` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -653,6 +653,37 @@ if live.stale_checks() is Some(checks) {
 | `stale-disabled 3` 或 `rejected 3` | 分别检查手动取消开关和命令参数。 |
 
 在 Envoy 1.40.2 上将并发上限设为 2，让第 1、2 版各有一个查询停在权限目录。安装第 3 版后，错误版本的清理命令未释放任何名额。5 轮中，正确命令均返回 `drain-complete 2 2 0 3`，10 次旧请求均返回 503，均未到达订单服务。两次目录查询仍未回复时，Bob 每轮都能使用新策略读取订单。[原生边界测试](transport/stale_drain_wbtest.mbt) · [五轮实测](verification/stale-drain-grace-rounds.json) · [完整联调](verification/stale-drain-grace-results.json)
+
+### 在后台清理旧检查，同时接收紧急撤权
+
+如果下一次撤权不能等到宽限期结束，启用 `manual_stale_cancellation=true` 后可用 `start_drain` 提交后台任务。快照范围和初始数量在提交时确定，宽限期从子任务运行时开始。下面的例子在等待旧检查退出时先撤下监听器。此次停止接流新产生的失效检查留给下一次清理。
+
+```moonbit
+@async.with_task_group(group => {
+  if live.stale_checks() is Some(checks) &&
+    checks.start_drain(group, grace_ms=500, cleanup_ms=1000) is Some(task) {
+    readiness.set_ready(false)
+    let report = task.wait()
+    println(report.remaining)
+  }
+})
+```
+
+这里的 `readiness` 是创建监听器时传入的就绪开关。未启用手动模式时，`start_drain` 返回 `None`。调用方可用 `task.try_wait()` 查询进度，任务仍在运行时返回 `None`。退出任务组会取消尚未完成的后台任务。显式调用 `task.cancel()` 也可停止等待，已发出的取消信号仍然有效。
+
+在 `reload-checkpoint-async` 示例中启用 `--manual-stale-cancellation`，通过标准输入提交命令。每条回复的最后一个数都是回复时已安装的策略版本。下表从第 2 版开始，假设已有一个旧查询正在等待目录回复。
+
+| 命令 | 可能的回复 | 含义 |
+|---|---|---|
+| `start-drain 2 500 1000` | `drain-started 1 2` | 核对版本后启动任务 1。两段等待时间与 `drain-stale` 相同。 |
+| `start-drain 2 0 0` | `drain-busy 1 2` | 任务 1 尚在运行，重复提交不会替换它。 |
+| `ready-at 3` | `waiting 2` | 立即停止接流，等待第 3 版。 |
+| `poll-drain 1` | `drain-running 1 2` | 任务 1 仍在运行。 |
+| `poll-drain 1` | `drain-finished 1 1 1 0 2` | 数字依次为任务号、初始数、新发信号数、返回时剩余数和当前版本。 |
+
+`stop-drain 1` 停止运行中的任务并返回 `drain-stopped 1 2`。若任务已经结束，查询和停止都会返回原报告。报告记录完成时的状态，剩余数大于 0 时可用 `wait-stale` 重新确认当前全部旧检查的清理进度。示例只保留最近一次后台任务。停止后或启动新任务后，旧编号返回 `drain-unknown`。编号只在本次进程内有效，重启后须丢弃旧编号。
+
+[五轮 Envoy 联调](verification/background-drain-rounds.json)中，每轮在宽限期内停止接流，再安装下一版策略。两个版本的旧查询同时占用并发名额时，第一份快照只取消其中一个。另一条查询仍在等待时，Bob 的 5 次订单请求均返回 200，上游仅收到核实后的身份。两条旧查询每轮均返回 503，均未到达上游。[原生边界测试](transport/background_drain_wbtest.mbt) · [完整联调](verification/background-drain-results.json)
 
 ### 防止迟到的更新恢复已撤销的权限
 

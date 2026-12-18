@@ -79,6 +79,11 @@ pub fn StaleChecks::pending(self : StaleChecks) -> Int32 {
 /// snapshots never signal a batch twice. Use wait to confirm completion.
 pub fn StaleChecks::request_cancel(self : StaleChecks) -> Int32? {
   guard self.manual else { return None }
+  Some(self.signal_pending())
+}
+
+///|
+fn StaleChecks::signal_pending(self : StaleChecks) -> Int32 {
   let mut count = 0
   for batch in self.batches {
     if batch.pending > 0 &&
@@ -89,7 +94,7 @@ pub fn StaleChecks::request_cancel(self : StaleChecks) -> Int32? {
       signal.broadcast()
     }
   }
-  Some(count)
+  count
 }
 
 ///|
@@ -135,16 +140,46 @@ pub async fn StaleChecks::drain(
   cleanup_ms~ : Int32,
 ) -> StaleDrain? {
   guard self.manual else { return None }
+  Some(self.run_drain(self.pending(), grace_ms, cleanup_ms))
+}
+
+///|
+/// Start a drain without blocking the caller. The snapshot and initial count
+/// are fixed at submission. The grace timer starts when the child runs.
+/// Returns None unless manual cancellation is enabled. Poll with try_wait or
+/// await the task with wait. Leaving the group cancels unfinished work.
+/// Cancelling the task cannot retract signals already sent to policies.
+pub fn[G] StaleChecks::start_drain(
+  self : StaleChecks,
+  group : @async.TaskGroup[G],
+  grace_ms~ : Int32,
+  cleanup_ms~ : Int32,
+) -> @async.Task[StaleDrain]? {
+  guard self.manual else { return None }
   let initial = self.pending()
+  Some(
+    group.spawn(no_wait=true, () => {
+      self.run_drain(initial, grace_ms, cleanup_ms)
+    }),
+  )
+}
+
+///|
+async fn StaleChecks::run_drain(
+  self : StaleChecks,
+  initial : Int32,
+  grace_ms : Int32,
+  cleanup_ms : Int32,
+) -> StaleDrain {
   if initial == 0 || self.wait(timeout_ms=grace_ms) {
-    return Some({ initial, signalled: 0, remaining: 0, })
+    return { initial, signalled: 0, remaining: 0, }
   }
   if @async.is_being_cancelled() {
     @async.pause()
   }
-  guard self.request_cancel() is Some(signalled) else { return None }
+  let signalled = self.signal_pending()
   ignore(self.wait(timeout_ms=cleanup_ms))
-  Some({ initial, signalled, remaining: self.pending(), })
+  { initial, signalled, remaining: self.pending(), }
 }
 
 ///|

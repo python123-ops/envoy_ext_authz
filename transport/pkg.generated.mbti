@@ -2,6 +2,7 @@
 package "python123-ops/envoy_ext_authz/transport"
 
 import {
+  "moonbitlang/async",
   "moonbitlang/core/debug",
   "moonbitstack/moonrpc/net",
   "moonbitstack/moontls/tls",
@@ -276,6 +277,7 @@ pub struct StaleChecks {
 pub async fn StaleChecks::drain(Self, grace_ms~ : Int32, cleanup_ms~ : Int32) -> StaleDrain?
 pub fn StaleChecks::pending(Self) -> Int32
 pub fn StaleChecks::request_cancel(Self) -> Int32?
+pub fn[G] StaleChecks::start_drain(Self, @async.TaskGroup[G], grace_ms~ : Int32, cleanup_ms~ : Int32) -> @async.Task[StaleDrain]?
 pub async fn StaleChecks::wait(Self, timeout_ms~ : Int32) -> Bool
 
 #derive(Eq, @debug.Debug)
