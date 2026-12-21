@@ -1304,6 +1304,7 @@ def is_reload_ack(line):
         b"updates-drained", b"updates-pending", b"draining", b"ready", b"waiting",
         b"stale-pending", b"stale-drained", b"stale-disabled", b"cancel-requested", b"no-cancel",
         b"drain-complete", b"drain-pending", b"drain-started", b"drain-running", b"drain-finished",
+        b"drain-report", b"drain-interrupted",
         b"drain-busy", b"drain-stopped", b"drain-unknown", b"drain-progress", b"drain-signalled",
         b"threshold-regression", b"readiness-disabled", b"target-conflict", b"readiness-mode")
 
@@ -2292,11 +2293,13 @@ def verify_background_drain(upstream, backend, pool, update, *, scoped):
             update(bad, "rejected 2")
         started = update("start-drain 2 10000 500", "drain-started 1 2")
         busy = update("start-drain 2 0 0", "drain-busy 1 2")
+        update("report-drain 1", "drain-running 1 2")
         withdrawn = update("ready-at 3", "waiting 2")
         running_ack = update("poll-drain 1", "drain-running 1 2")
         record(verify_request(upstream, "readiness withdrawal takes effect during background grace", 503, **bob),
                controls=[started, busy, withdrawn, running_ack])
         stopped = update("stop-drain 1", "drain-stopped 1 2")
+        update("report-drain 1", "drain-interrupted 1 2 1 1 0 2")
         update("poll-drain 1", "drain-unknown 2")
         update("progress-drain 1", "drain-unknown 2")
         update("signal-drain 1 2", "drain-unknown 2")
@@ -2336,6 +2339,7 @@ def verify_background_drain(upstream, backend, pool, update, *, scoped):
     try:
         old = hold()
         update("2 acme=alice,other=bob", "applied 2")
+        update("report-drain 1", "drain-unknown 2")
         if scoped:
             scoped_cleanup(old)
         else:
@@ -2345,6 +2349,56 @@ def verify_background_drain(upstream, backend, pool, update, *, scoped):
             raise AssertionError("unexpected upstream or directory traffic during background cleanup")
     finally:
         backend.release_alice.set()
+    cases.extend(verify_drain_history(upstream, update, scoped=scoped))
+    return cases
+
+
+def verify_drain_history(upstream, update, *, scoped):
+    revision, last = (3, 2) if scoped else (4, 3)
+    prefix = "scoped" if scoped else "background"
+    cases = []
+
+    def check(label, controls, *, allowed=False):
+        if allowed:
+            result = verify_request(upstream, f"{prefix}: {label}", 200, path="/tenants/other/orders/1",
+                                    headers={"Authorization": "Bearer bob-demo"}, user="bob",
+                                    upstream_authorization=False)
+        else:
+            result = verify_request(upstream, f"{prefix}: {label}", 403)
+        cases.append({**result, "drain_history": prefix, "controls": controls})
+
+    for invalid in ("report-drain", "report-drain 01", "report-drain -1", "report-drain 1 2",
+                    "report-drain 18446744073709551616"):
+        update(invalid, f"rejected {revision}")
+    first = "drain-report 1 2 1 0 0" if scoped else "drain-interrupted 1 2 1 1 0"
+    recent = f"drain-report {last} {revision} 1 1 1"
+    check("historical outcomes cannot restore a revoked grant", [
+        update("report-drain 1", f"{first} {revision}"),
+        update(f"report-drain {last}", f"{recent} {revision}"),
+        update(f"progress-drain {last}", f"drain-progress {last} {revision} 1 0 0 {revision}")])
+
+    current = revision + 1
+    update(f"{current} other=bob", f"applied {current}")
+    update(f"start-drain {current} 0 0", f"drain-started {last + 1} {current}")
+    check("archived IDs are readable but cannot control a newer drain", [
+        update(f"report-drain {last}", f"{recent} {current}"),
+        update(f"stop-drain {last}", f"drain-unknown {current}"),
+        update(f"signal-drain {last} {current}", f"drain-unknown {current}"),
+        update(f"report-drain {last + 1}", f"drain-report {last + 1} {current} 0 0 0 {current}",
+               interim=f"drain-running {last + 1} {current}")], allowed=True)
+    if not scoped:
+        # The current handle is separate from the 32 archived outcomes.
+        for task_id in range(last + 2, 34):
+            update(f"start-drain {current} 0 0", f"drain-started {task_id} {current}")
+            update(f"report-drain {task_id}", f"drain-report {task_id} {current} 0 0 0 {current}",
+                   interim=f"drain-running {task_id} {current}")
+        oldest = update("report-drain 1", f"{first} {current}")
+        update(f"start-drain {current} 0 0", f"drain-started 34 {current}")
+        check("the 33rd archived task evicts only the oldest outcome", [
+            oldest, update("report-drain 1", f"drain-unknown {current}"),
+            update("report-drain 2", f"drain-report 2 3 1 1 0 {current}"),
+            update("report-drain 33", f"drain-report 33 {current} 0 0 0 {current}")])
+    verify_drain_counts(2, 0)
     return cases
 
 

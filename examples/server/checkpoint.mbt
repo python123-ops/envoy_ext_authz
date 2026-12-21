@@ -159,6 +159,7 @@ priv struct DrainControl {
   group : @async.TaskGroup[Unit]
   mut id : UInt64
   mut tracked : TrackedDrain?
+  history : @transport.StaleDrainHistory
 }
 
 ///|
@@ -169,16 +170,47 @@ fn DrainControl::start(
   grace_ms : Int32,
   cleanup_ms : Int32,
 ) -> String raise {
-  if self.tracked is Some({ task, .. }) && task.try_wait() is None {
-    return "drain-busy \{self.id}"
+  let previous = if self.tracked is Some(old) {
+    guard old.task.try_wait() is Some(report) else {
+      return "drain-busy \{self.id}"
+    }
+    Some((old.revision, report))
+  } else {
+    None
   }
   guard self.id < 18446744073709551615UL else { return "rejected" }
   guard checks.start_drain(self.group, grace_ms~, cleanup_ms~) is Some(task) else {
     return "stale-disabled"
   }
+  if previous is Some((version, report)) {
+    ignore(self.history.record(self.id, revision=version, Finished(report)))
+  }
   self.id += 1UL
   self.tracked = Some({ revision, checks, task, })
   "drain-started \{self.id}"
+}
+
+///|
+fn DrainControl::report(self : DrainControl, id : UInt64) -> String raise {
+  let (revision, outcome) : (UInt64, @transport.StaleDrainOutcome) = if id ==
+    self.id &&
+    self.tracked is Some(active) {
+    guard active.task.try_wait() is Some(done) else {
+      return "drain-running \{id}"
+    }
+    (active.revision, Finished(done))
+  } else {
+    guard self.history.get(id) is Some(entry) else { return "drain-unknown" }
+    (entry.revision, entry.outcome)
+  }
+  match outcome {
+    Finished({ initial, signalled, remaining, }) =>
+      "drain-report \{id} \{revision} \{initial} \{signalled} \{remaining}"
+    Stopped({ captured, pending, cancel_requested, }) => {
+      guard cancel_requested is Some(requested) else { return "stale-disabled" }
+      "drain-interrupted \{id} \{revision} \{captured} \{pending} \{requested}"
+    }
+  }
 }
 
 ///|
@@ -206,14 +238,16 @@ fn DrainControl::query(
   id : UInt64,
   stop~ : Bool,
 ) -> String raise {
-  guard id == self.id && self.tracked is Some({ task, .. }) else {
+  guard id == self.id && self.tracked is Some({ task, checks, revision, }) else {
     return "drain-unknown"
   }
   if task.try_wait() is Some({ initial, signalled, remaining, }) {
     return "drain-finished \{id} \{initial} \{signalled} \{remaining}"
   }
   if stop {
+    let progress = checks.progress()
     task.cancel()
+    ignore(self.history.record(id, revision~, Stopped(progress)))
     self.tracked = None
     "drain-stopped \{id}"
   } else {
@@ -273,6 +307,8 @@ async fn[T] checkpoint_reply(
       guard expected == live.current_revision() else { return "base-mismatch" }
       control.signal(id)
     }
+    [.. b"report-drain ", .. field] =>
+      control.report(parse_revision(@utf8.decode(field)))
     [.. b"poll-drain ", .. field] =>
       control.query(parse_revision(@utf8.decode(field)), stop=false)
     [.. b"stop-drain ", .. field] =>
@@ -409,7 +445,12 @@ async fn[T] run_checkpoint_orders(
       () => live.server.serve(host="127.0.0.1", port=grpc_port),
       () => {
         @async.with_task_group(group => {
-          let control : DrainControl = { group, id: 0UL, tracked: None, }
+          let control : DrainControl = {
+            group,
+            id: 0UL,
+            tracked: None,
+            history: @transport.StaleDrainHistory::new().unwrap(),
+          }
           read_snapshot_lines(@stdio.stdin, line => {
             let result = checkpoint_reply(
               live,

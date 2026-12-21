@@ -152,6 +152,7 @@ async test "background IDs cannot wrap or replace the last completed report" {
       group,
       id: 18446744073709551614UL,
       tracked: None,
+      history: @transport.StaleDrainHistory::new().unwrap(),
     }
     assert_eq(
       control.start(checks, revision=42UL, 0, 0),
@@ -160,6 +161,11 @@ async test "background IDs cannot wrap or replace the last completed report" {
     let report = control.tracked.unwrap().task.wait()
     assert_eq(report.initial, 0)
     assert_eq(control.start(checks, revision=42UL, 0, 0), "rejected")
+    assert_eq(
+      control.report(control.id),
+      "drain-report 18446744073709551615 42 0 0 0",
+    )
+    assert_true(control.history.recent().is_empty())
     assert_eq(control.query(0UL, stop=true), "drain-unknown")
     assert_eq(control.progress(0UL), "drain-unknown")
     assert_eq(control.signal(0UL), "drain-unknown")
@@ -175,6 +181,50 @@ async test "background IDs cannot wrap or replace the last completed report" {
       control.query(control.id, stop=false),
       "drain-finished 18446744073709551615 0 0 0",
     )
+  })
+}
+
+///|
+async test "retired reports remain read-only and failed starts preserve the last live handle" {
+  let policy = @authz.AsyncService::new(_ => Allow([]), allowed_headers=[], identity_headers=[])
+  let live = @transport.new_reloadable_async_server(
+    policy,
+    manual_stale_cancellation=true,
+  )
+  let disabled = @transport.new_reloadable_async_server(
+    policy,
+    reject_stale_results=true,
+  )
+  @async.with_task_group(group => {
+    let control : DrainControl = {
+      group,
+      id: 0UL,
+      tracked: None,
+      history: @transport.StaleDrainHistory::new(limit=2).unwrap(),
+    }
+    assert_eq(control.report(0UL), "drain-unknown")
+    for i in 1..<5 {
+      let id = i.to_uint64()
+      let checks = live.stale_checks().unwrap()
+      assert_eq(
+        control.start(checks, revision=id, 0, 0),
+        "drain-started " + i.to_string(),
+      )
+      ignore(control.tracked.unwrap().task.wait())
+    }
+    assert_eq(
+      control.start(disabled.stale_checks().unwrap(), revision=5UL, 0, 0),
+      "stale-disabled",
+    )
+    assert_eq(control.report(1UL), "drain-unknown")
+    assert_eq(control.report(2UL), "drain-report 2 2 0 0 0")
+    assert_eq(control.report(3UL), "drain-report 3 3 0 0 0")
+    assert_eq(control.report(4UL), "drain-report 4 4 0 0 0")
+    assert_eq(control.query(2UL, stop=true), "drain-unknown")
+    assert_eq(control.signal(3UL), "drain-unknown")
+    assert_eq(control.progress(3UL), "drain-unknown")
+    assert_eq(control.progress(4UL), "drain-progress 4 4 0 0 0")
+    assert_eq(control.history.recent().length(), 2)
   })
 }
 

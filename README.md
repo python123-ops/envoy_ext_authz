@@ -17,7 +17,7 @@ python3 verification/run.py --demo --output _build/tenant-demo.json
 
 ## 接入服务
 
-Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.62` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.62 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.62` 的依赖。安装已发布版本的命令如下。
+Mooncakes 上的 `0.1.0-rc.1` 提供同步策略。`0.1.0-rc.63` 源码还支持异步策略、按版本热更新、检查点恢复、Prometheus 鉴权指标、路由权限、就绪探测、凭据头清理、追踪上下文、结构化拒绝响应和双向 TLS。策略可以使用客户端证书身份、JWT 中的租户、角色和布尔声明，或路由要求的 OAuth 权限来授权。使用 rc.63 时，将 SDK 和项目目录加入同一个 `moon.work` 的 `members`，并声明对 `python123-ops/envoy_ext_authz@0.1.0-rc.63` 的依赖。安装已发布版本的命令如下。
 
 ```sh
 moon add python123-ops/envoy_ext_authz@0.1.0-rc.1
@@ -681,7 +681,7 @@ if live.stale_checks() is Some(checks) {
 | `poll-drain 1` | `drain-running 1 2` | 任务 1 仍在运行。 |
 | `poll-drain 1` | `drain-finished 1 1 1 0 2` | 数字依次为任务号、初始数、新发信号数、返回时剩余数和当前版本。 |
 
-`stop-drain 1` 停止运行中的任务并返回 `drain-stopped 1 2`。若任务已经结束，查询和停止都会返回原报告。报告记录完成时的状态，剩余数大于 0 时可用 `wait-stale` 重新确认当前全部旧检查的清理进度。示例只保留最近一次后台任务。停止后或启动新任务后，旧编号返回 `drain-unknown`。编号只在本次进程内有效，重启后须丢弃旧编号。
+`stop-drain 1` 停止运行中的任务并返回 `drain-stopped 1 2`。若任务已经结束，查询和停止都会返回原报告。报告记录完成时的状态，剩余数大于 0 时可用 `wait-stale` 重新确认当前全部旧检查的清理进度。示例只保留最近一次后台任务的操作句柄。停止后或启动新任务后，可用 `report-drain` 读取归档结果。编号只在本次进程内有效，重启后须丢弃旧编号。
 
 [五轮 Envoy 联调](verification/background-drain-rounds.json)中，每轮在宽限期内停止接流，再安装下一版策略。两个版本的旧查询同时占用并发名额时，第一份快照只取消其中一个。另一条查询仍在等待时，Bob 的 5 次订单请求均返回 200，上游仅收到核实后的身份。两条旧查询每轮均返回 503，均未到达上游。[原生边界测试](transport/background_drain_wbtest.mbt) · [完整联调](verification/background-drain-results.json)
 
@@ -704,11 +704,35 @@ if live.stale_checks() is Some(checks) {
 | `signal-drain 1 3` | `drain-signalled 1 1 3` | 向任务 1 的快照提前发出取消请求，新增 1 个。重复执行时新增数为 0。 |
 | `progress-drain 1` | `drain-progress 1 2 1 0 0 3` | 任务 1 的检查已退出。后续失效的检查不影响这个结果。 |
 
-`signal-drain` 核对任务号和当前版本，沿用原快照，不会停止后台任务或重置计时。手动提前发出的信号单独计数，任务不再重复发送。`poll-drain` 保留任务返回时的报告，即使报告里的剩余数大于 0，稍后也可用 `progress-drain` 确认同一批检查是否已退出。被停止或被新任务替换的编号返回 `drain-unknown`。
+`signal-drain` 核对任务号和当前版本，沿用原快照，不会停止后台任务或重置计时。手动提前发出的信号单独计数，任务不再重复发送。`poll-drain` 保留任务返回时的报告，即使报告里的剩余数大于 0，稍后也可用 `progress-drain` 确认同一批检查是否已退出。任务停止或被新任务替换后，`poll-drain`、`progress-drain`、`stop-drain` 和 `signal-drain` 对旧编号返回 `drain-unknown`。
 
 手动模式下，`/metrics` 额外提供 `envoy_ext_authz_stale_checks_cancel_requested`，统计监听器上已请求取消但尚未退出的旧检查。它是 `envoy_ext_authz_stale_checks_pending` 的子集，两个指标都覆盖当前监听器的所有旧检查。
 
 [五轮 Envoy 联调](verification/scoped-drain-progress-rounds.json)中，两个并发名额均被占用。每轮提前取消第一批后，第二批仍在等待，Bob 均能使用释放的名额读取订单。两个旧请求每轮均返回 503，均未到达上游。[进度与重叠快照测试](transport/stale_progress_wbtest.mbt) · [完整联调](verification/scoped-drain-progress-results.json)
+
+### 跨版本查询后台清理结果
+
+若部署程序在第 4 版启动清理，直到第 5 版发布后才来读取结果，可用 `report-drain 3` 查询任务 3。示例服务保留当前任务和最近 32 条归档记录。主动停止时立即归档，正常结束的任务在下一次成功启动时归档。启动失败不会挤掉已有记录。
+
+| 回复示例 | 如何解读 |
+|---|---|
+| `drain-running 3 4` | 任务 3 仍在运行，当前版本为 4。 |
+| `drain-report 3 4 1 1 1 5` | 任务 3 在第 4 版启动，初始 1 个检查，新发 1 个取消信号，任务返回时仍有 1 个检查未退出。查询时已安装第 5 版。 |
+| `drain-interrupted 1 2 1 1 0 5` | 任务 1 在第 2 版启动。快照捕获 1 个检查，停止等待时仍有 1 个未退出，其中 0 个已请求取消。查询时已安装第 5 版。 |
+| `drain-unknown 1 5` | 当前进程没有保留这个编号的记录，不能据此推断清理已完成。 |
+
+归档只保留任务编号、启动版本、结束方式和计数。历史计数不会随后续清理变化。若要在下次发布后确认原快照的本地回调是否全部退出，请保留 SDK 的 `StaleChecks` 句柄并调用 `progress()` 或 `wait`。示例进程重启后历史清空，任务编号从 1 重新开始。
+
+自行实现控制通道时，每个串行任务队列可单独创建一份 `@transport.StaleDrainHistory`。容量可设为 1 至 4096，默认 32，超出范围时构造函数返回 `None`。按递增的非零编号写入 `Finished(report)` 或 `Stopped(progress)`。重复或倒序写入返回 `false`，已有记录保持不变。
+
+```moonbit
+let history = @transport.StaleDrainHistory::new(limit=32).unwrap()
+if history.record(id, revision=start_revision, Finished(report)) {
+  println(history.recent().length())
+}
+```
+
+`get(id)` 按编号查找记录，`recent()` 返回从新到旧排列的数组副本。容量满时，下一条有效写入只淘汰最早的一条。[容量与编号边界测试](transport/drain_history_wbtest.mbt) · [五轮发布回归](verification/drain-history-rounds.json) · [完整 Envoy 联调](verification/drain-history-results.json)
 
 ### 防止迟到的更新恢复已撤销的权限
 

@@ -288,6 +288,27 @@ pub struct StaleDrain {
   remaining : Int32
 }
 
+pub struct StaleDrainHistory {
+  // private fields
+}
+pub fn StaleDrainHistory::get(Self, UInt64) -> StaleDrainRecord?
+pub fn StaleDrainHistory::new(limit? : Int32) -> Self?
+pub fn StaleDrainHistory::recent(Self) -> Array[StaleDrainRecord]
+pub fn StaleDrainHistory::record(Self, UInt64, revision~ : UInt64, StaleDrainOutcome) -> Bool
+
+#derive(Eq, @debug.Debug)
+pub(all) enum StaleDrainOutcome {
+  Finished(StaleDrain)
+  Stopped(StaleProgress)
+}
+
+#derive(Eq, @debug.Debug)
+pub struct StaleDrainRecord {
+  id : UInt64
+  revision : UInt64
+  outcome : StaleDrainOutcome
+}
+
 #derive(Eq, @debug.Debug)
 pub struct StaleProgress {
   captured : Int32
