@@ -3,6 +3,7 @@
 import argparse
 import base64
 import copy
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import hashlib
@@ -3129,7 +3130,8 @@ def verify(args, tmp, upstream):
     envoy = envoy_command(args)
     cases = []
     measurements = {}
-    for mode in ("simple", "tenant", "async", "route", "bearer"):
+    cases.extend(verify_tenant(args, tmp, upstream, measurements))
+    for mode in ("simple", "async", "route", "bearer"):
         log = tmp / (mode + "-envoy.log")
         command = [str(args.server), mode] + (["--metrics"] if mode == "async" else [])
         with running(command, tmp / (mode + "-authz.log"), 19001) as authz:
@@ -3172,33 +3174,13 @@ def verify(args, tmp, upstream):
                 if mode == "async":
                     cases.extend(verify_async(upstream))
                     continue
-                cases.append(verify_request(upstream, mode + " allow", 200, user="alice",
-                                            upstream_authorization=True if mode == "simple" else None))
-                cases.append(verify_request(upstream, mode + " other tenant", 403,
-                                            path="/tenants/other/orders/1"))
-                cases.append(verify_request(upstream, mode + " missing credential", 401, headers={},
-                                            challenges=[] if mode == "simple" else None))
-                cases.append(verify_request(upstream, mode + " authoritative identity", 200,
-                                            headers={**HEADERS, "x-authenticated-user": "other"}, user="alice"))
-                if mode == "tenant":
-                    cases.append(verify_request(upstream, "second tenant owner", 200,
-                                                headers={"Authorization": "Bearer bob-demo"},
-                                                path="/tenants/other/orders/1", user="bob"))
-                    if args.samples:
-                        measurements["enabled"] = benchmark(args.samples, args.concurrency, ["alice"])
-                    authz.send_signal(signal.SIGSTOP)
-                    try:
-                        cases.append(verify_request(upstream, "policy service deadline", 503))
-                    finally:
-                        authz.send_signal(signal.SIGCONT)
-                    authz.terminate()
-                    authz.wait(4)
-                    cases.append(verify_request(upstream, "policy service stopped", 503))
-        if mode == "tenant":
-            details = log.read_text(errors="replace")
-            for marker in ("ext_authz_denied", "ext_authz_error"):
-                if marker not in details:
-                    raise AssertionError(f"missing Envoy log evidence: {marker}")
+                cases.extend([
+                    verify_request(upstream, "simple allow", 200, user="alice", upstream_authorization=True),
+                    verify_request(upstream, "simple other tenant", 403, path="/tenants/other/orders/1"),
+                    verify_request(upstream, "simple missing credential", 401, headers={}, challenges=[]),
+                    verify_request(upstream, "simple authoritative identity", 200,
+                                   headers={**HEADERS, "x-authenticated-user": "other"}, user="alice"),
+                ])
     cases.extend(verify_readiness(args, tmp, upstream, envoy))
     cases.extend(verify_shared_capacity(args, tmp, upstream, envoy))
     directory = tmp / "mtls"
@@ -3263,23 +3245,84 @@ def build_environment(envoy):
     }
 
 
-def verify_demo(args, tmp, upstream):
-    """Run the tenant policy through Envoy and observe what reaches the upstream."""
+def verify_tenant(args, tmp, upstream, measurements):
+    """Check the decision, upstream observation and corresponding Envoy access log."""
+    log = tmp / "tenant-envoy.log"
+    cases = []
+
+    def check(name, status, **kwargs):
+        def inspect(response, body):
+            if status not in (401, 403):
+                return {}
+            if response.headers.get_all("Cache-Control", []) != ["no-store"] or body:
+                raise AssertionError(f"{name}: expected an empty, non-cacheable denial")
+            return {"cache_control": "no-store"}
+
+        case = verify_request(
+            upstream, name, status, **kwargs, inspect_response=inspect,
+            challenges=['Bearer realm="orders"'] if status == 401 else [],
+            upstream_authorization=False if status == 200 else None,
+        )
+        cases.append(case)
+
     with running([str(args.server), "tenant"], tmp / "tenant.log", 19001) as authz:
-        with running(envoy_command(args) + [str(CONFIG)], tmp / "gateway.log", 19000):
+        with running(envoy_command(args) + [str(CONFIG)], log, 19000):
             other = "/tenants/other/orders/1"
-            cases = [
-                verify_request(upstream, "Alice reads Acme order", 200, user="alice"),
-                verify_request(upstream, "Alice cannot read other tenant", 403, path=other),
-                verify_request(upstream, "Bob reads own tenant", 200, path=other,
-                               headers={"Authorization": "Bearer bob-demo"}, user="bob"),
-                verify_request(upstream, "missing credential", 401, headers={}),
-                verify_request(upstream, "verified identity replaces caller header", 200,
-                               headers={**HEADERS, "x-authenticated-user": "bob"}, user="alice"),
-            ]
+            forged = {"x-authenticated-user": "bob"}
+            check("Alice reads Acme order", 200, user="alice")
+            check("Alice cannot read other tenant", 403, path=other)
+            check("Bob reads own tenant", 200, path=other, headers={"Authorization": "Bearer bob-demo"}, user="bob")
+            check("missing credential", 401, headers={})
+            check("caller identity alone is not a credential", 401, path=other, headers=forged)
+            check("Alice cannot impersonate Bob across tenants", 403, path=other, headers={**HEADERS, **forged})
+            check("verified identity replaces caller header", 200, headers={**HEADERS, **forged}, user="alice")
+            check("duplicate caller identities replaced once", 200,
+                  headers={**HEADERS, **forged, "X-Authenticated-User": "other"}, user="alice")
+            check("ambiguous tenant query denied", 403, path=ORDER + "?tenant=other")
+            check("conflicting bearer credentials rejected", 401,
+                  headers={**HEADERS, "authorization": "Bearer bob-demo"})
+            authz.send_signal(signal.SIGSTOP)
+            try:
+                check("policy service deadline", 503)
+            finally:
+                authz.send_signal(signal.SIGCONT)
+            check("resumed policy consumes credentials", 200, user="alice")
+            if args.samples:
+                measurements["enabled"] = benchmark(args.samples, args.concurrency, ["alice"])
             authz.terminate()
             authz.wait(timeout=5)
-            cases.append(verify_request(upstream, "authorization service offline", 503))
+            check("authorization service offline", 503)
+
+    # Only the sequential checks can return non-200. Envoy workers may flush
+    # separate access log buffers in different orders on shutdown.
+    failures = Counter(
+        (int(status), detail) for status, detail in
+        re.findall(r"^gateway (\d{3}) (\S+)", log.read_text(errors="replace"), re.M)
+        if status != "200"
+    )
+    for case in cases:
+        status = case["http"]
+        if status != 200:
+            detail = "ext_authz_error" if status == 503 else "ext_authz_denied"
+            failures[status, detail] -= 1
+            case["gateway_detail"] = detail
+    if any(failures.values()):
+        raise AssertionError(f"Envoy denial/error counts differ from observed responses: {failures}")
+    return cases
+
+
+def showcase(args, tmp, upstream):
+    """Exercise the three deployment scenarios without running the stress suites."""
+    cases = [{**case, "scenario": "tenant"} for case in verify_tenant(args, tmp, upstream, {})]
+    envoy = envoy_command(args)
+    directory = tmp / "mtls"
+    directory.mkdir(mode=0o700)
+    issue_test_certificates(directory)
+    cases.extend({**case, "scenario": "workload"}
+                 for case in verify_source_principal(args, tmp, upstream, envoy, directory))
+    for mode in ("discard", "scoped"):
+        cases.extend({**case, "scenario": "revocation"}
+                     for case in verify_pending_results(args, tmp, upstream, envoy, mode=mode))
     return cases
 
 
@@ -3296,11 +3339,14 @@ def main():
     parser.add_argument("--rollout-rounds", type=int, default=0,
                         help="repeat checkpoint rollouts and asynchronous revocation checks")
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--demo", action="store_true",
+    demos = parser.add_mutually_exclusive_group()
+    demos.add_argument("--showcase", action="store_true",
+                       help="run tenant, workload certificate and in-flight revocation scenarios")
+    demos.add_argument("--demo", action="store_true",
                         help="exercise tenant isolation, identity forwarding and outage handling only")
     args = parser.parse_args()
-    if args.demo and (args.samples or args.capacity_rounds or args.benchmark_rounds or args.rollout_rounds):
-        parser.error("--demo runs separately from rollout, capacity and benchmark checks")
+    if (args.demo or args.showcase) and (args.samples or args.capacity_rounds or args.benchmark_rounds or args.rollout_rounds):
+        parser.error("demo modes run separately from rollout, capacity and benchmark checks")
     if args.rollout_rounds < 0 or (args.rollout_rounds and (args.samples or args.benchmark_rounds or args.capacity_rounds)):
         parser.error("rollout rounds must be nonnegative and run separately")
     if args.samples < 0 or args.concurrency < 1:
@@ -3312,8 +3358,10 @@ def main():
     args.server = args.server.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="ext-authz-") as tmp:
         with business_upstream(19002, Upstream) as upstream:
-            if args.demo:
-                cases, measurements = verify_demo(args, Path(tmp), upstream), {}
+            if args.showcase:
+                cases, measurements = showcase(args, Path(tmp), upstream), {}
+            elif args.demo:
+                cases, measurements = verify_tenant(args, Path(tmp), upstream, {}), {}
             elif args.capacity_rounds or args.rollout_rounds:
                 run_round = verify_checkpoint_rollout if args.rollout_rounds else verify_shared_capacity
                 cases, measurements = [], {}
@@ -3328,6 +3376,8 @@ def main():
                 cases, measurements = verify(args, Path(tmp), upstream)
     report = {
         **build_environment(args.envoy),
+        "module_version": re.search(r'^version = "([^"]+)"', (CONFIG.parents[1] / "moon.mod").read_text(), re.M)[1],
+        "runner_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "server_sha256": hashlib.sha256(args.server.read_bytes()).hexdigest(),
         "config_sha256": hashlib.sha256(CONFIG.read_bytes()).hexdigest(),
         "gateway_identity_config_sha256": hashlib.sha256(IDENTITY_CONFIG.read_bytes()).hexdigest(),
@@ -3337,8 +3387,9 @@ def main():
         "reproduce": f"moon build --target native --release examples/server && python3 verification/run.py --samples {args.samples} --concurrency {args.concurrency}",
         "cases": cases, "benchmark": measurements,
     }
-    if args.demo:
-        report["reproduce"] = "moon build --target native --release examples/server && python3 verification/run.py --demo"
+    if args.demo or args.showcase:
+        option = "--demo" if args.demo else "--showcase"
+        report["reproduce"] = f"moon build --target native --release examples/server && python3 verification/run.py {option}"
     if args.benchmark_rounds:
         report["reproduce"] += f" --benchmark-rounds {args.benchmark_rounds}"
     if args.capacity_rounds:
@@ -3353,6 +3404,11 @@ def main():
         print(mode, {k: v for k, v in result.items() if k != "latencies_us"})
     if any(result["errors"] for result in measurements.values()):
         raise SystemExit("benchmark returned errors")
+    if args.showcase:
+        counts = Counter(case["scenario"] for case in cases)
+        print("Passed " + ", ".join(f"{count} {name}" for name, count in counts.items()) + " checks")
+    elif cases:
+        print(f"Passed {len(cases)} checks")
 
 
 if __name__ == "__main__":

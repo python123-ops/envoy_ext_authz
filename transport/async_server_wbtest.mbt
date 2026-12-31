@@ -18,6 +18,20 @@ async fn with_async_channel(
 }
 
 ///|
+async test "asynchronous Check accepts exactly 64 KiB and recovers after an oversized message" {
+  let paths = []
+  let service = @authz.AsyncService::new(
+    req => {
+      paths.push(req.path)
+      Allow([])
+    },
+    allowed_headers=[],
+    identity_headers=[],
+  )
+  verify_check_request_limit(new_async_server(service, max_in_flight=1), paths)
+}
+
+///|
 test "async server requires positive capacity and timeout" {
   let service = @authz.AsyncService::new(_ => Allow([]), allowed_headers=[], identity_headers=[])
   for invalid in [-1, 0] {

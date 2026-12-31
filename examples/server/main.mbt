@@ -260,7 +260,14 @@ async fn main {
         identity_headers~,
       ).with_consumed_credentials(["authorization", "api-key"])
     [_, "tenant"] =>
-      @authz.Service::new(tenant_policy(), allowed_headers~, identity_headers~)
+      @authz.Service::new(
+        tenant_policy(),
+        allowed_headers=[],
+        identity_headers~,
+      )
+      .with_consumed_credentials(["authorization"])
+      .with_bearer_challenge("orders")
+      .with_denial_no_store()
     [_, "route"] =>
       @authz.Service::with_context(
         route_policy,

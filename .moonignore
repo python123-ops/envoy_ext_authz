@@ -1,0 +1,3 @@
+/target/
+/verification/__pycache__/
+/verification/*.json

@@ -3,6 +3,54 @@
 let request_prefix = b"\x0a\x0d\x22\x0b\x12\x09\x12\x03GET\x22\x02/"
 
 ///|
+async fn verify_check_request_limit(
+  server : @grpc.GrpcServer,
+  paths : Array[String],
+) -> Unit {
+  let small = request_prefix + b"a"
+  let expected = @authz.Service::new(_ => Allow([]), allowed_headers=[], identity_headers=[]).check(
+    small,
+  )
+  with_async_channel(server, (channel, _) => {
+    // Pad a valid CheckRequest with unknown field 15. The three-byte varints
+    // encode payload lengths 65,516 through 65,518, excluding the gRPC frame.
+    for
+      (size, length) in [
+        (65_535, b"\xec\xff\x03"),
+        (65_536, b"\xed\xff\x03"),
+        (65_537, b"\xee\xff\x03"),
+      ] {
+      let prefix = small + b"\x7a" + length
+      let request = prefix + Bytes::make(size - prefix.length(), b'x')
+      let reply = channel.unary(check_path, request)
+      if size <= 65_536 {
+        assert_eq(reply.one(), expected)
+      } else {
+        assert_eq(reply.grpc_status, 8)
+        assert_true(reply.messages.is_empty())
+      }
+    }
+    assert_eq(paths, ["/a", "/a"])
+    assert_eq(channel.unary(check_path, request_prefix + b"b").one(), expected)
+    assert_eq(paths, ["/a", "/a", "/b"])
+  })
+}
+
+///|
+async test "synchronous Check accepts exactly 64 KiB and recovers after an oversized message" {
+  let paths = []
+  let service = @authz.Service::new(
+    req => {
+      paths.push(req.path)
+      Allow([])
+    },
+    allowed_headers=[],
+    identity_headers=[],
+  )
+  verify_check_request_limit(new_server(service), paths)
+}
+
+///|
 async test "Check returns distinct decisions on concurrent streams of one h2c connection" {
   let service = @authz.Service::new(
     req => if req.path == "/a" { Allow([]) } else { Deny(403) },
